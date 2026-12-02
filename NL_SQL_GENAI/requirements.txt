@@ -1,0 +1,5 @@
+torch
+numpy
+pandas
+streamlit
+mysql-connector-python>=9,<10

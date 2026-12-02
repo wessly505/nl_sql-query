@@ -1,0 +1,77 @@
+{
+  "dataset": "C:\\nl_sql query\\NL_SQL_GENAI\\data\\raw\\val.jsonl",
+  "total_examples": 208,
+  "canonical_exact_match_pct": 100.0,
+  "reconstructed_exact_match_pct": 98.56,
+  "valid_sql_rate_pct": 100.0,
+  "execution_accuracy_pct": 100.0,
+  "select_examples_evaluated": 179,
+  "categories": {
+    "aggregate": {
+      "total": 14,
+      "exact_match_pct": 100.0,
+      "exec_accuracy_pct": 100.0
+    },
+    "ddl": {
+      "total": 8,
+      "exact_match_pct": 100.0,
+      "exec_accuracy_pct": null
+    },
+    "delete": {
+      "total": 6,
+      "exact_match_pct": 100.0,
+      "exec_accuracy_pct": null
+    },
+    "distinct": {
+      "total": 4,
+      "exact_match_pct": 100.0,
+      "exec_accuracy_pct": 100.0
+    },
+    "filter": {
+      "total": 101,
+      "exact_match_pct": 97.03,
+      "exec_accuracy_pct": 100.0
+    },
+    "filter_compound": {
+      "total": 12,
+      "exact_match_pct": 100.0,
+      "exec_accuracy_pct": 100.0
+    },
+    "group_by": {
+      "total": 13,
+      "exact_match_pct": 100.0,
+      "exec_accuracy_pct": 100.0
+    },
+    "insert": {
+      "total": 6,
+      "exact_match_pct": 100.0,
+      "exec_accuracy_pct": null
+    },
+    "join": {
+      "total": 2,
+      "exact_match_pct": 100.0,
+      "exec_accuracy_pct": 100.0
+    },
+    "order_limit": {
+      "total": 19,
+      "exact_match_pct": 100.0,
+      "exec_accuracy_pct": 100.0
+    },
+    "select_all": {
+      "total": 8,
+      "exact_match_pct": 100.0,
+      "exec_accuracy_pct": 100.0
+    },
+    "select_cols": {
+      "total": 6,
+      "exact_match_pct": 100.0,
+      "exec_accuracy_pct": 100.0
+    },
+    "update": {
+      "total": 9,
+      "exact_match_pct": 100.0,
+      "exec_accuracy_pct": null
+    }
+  },
+  "sample_failures": []
+}
