@@ -40,18 +40,42 @@ def _table_matches(question, schema):
     return tables.pop()
 
 
+def _unmatched_explicit_table(question, schema):
+    match = re.search(
+        r"\b(?:all|every|each)\s+([A-Za-z_][A-Za-z0-9_]*)\b",
+        question,
+        re.IGNORECASE,
+    )
+    if not match or _table_matches_list(question, schema):
+        return None
+    requested_table = match.group(1)
+    available_tables = ", ".join(schema) if schema else "(none)"
+    raise ValueError(
+        f"Requested table '{requested_table}' is not in the active database "
+        f"schema. Available tables: {available_tables}."
+    )
+
+
 def _column_aliases(columns, table=None):
     aliases = {}
     for column in columns:
-        for alias in {column.lower(), column.lower().replace("_", " ")}:
+        normalized = column.lower()
+        column_aliases = {normalized, normalized.replace("_", " ")}
+        if normalized.endswith("y"):
+            column_aliases.add(normalized[:-1] + "ies")
+        elif not normalized.endswith("s"):
+            column_aliases.add(normalized + "s")
+        if normalized == "salary":
+            column_aliases.update({"pay", "paid", "wage", "compensation"})
+        for alias in column_aliases:
             aliases[alias] = column
-        if table and column.lower().endswith("_id"):
+        if table and normalized.endswith("_id"):
             table_stem = table.lower().replace("_", " ")
             if table_stem.endswith("ies"):
                 table_stem = table_stem[:-3] + "y"
             elif table_stem.endswith("s"):
                 table_stem = table_stem[:-1]
-            if column.lower()[:-3].replace("_", " ") == table_stem:
+            if normalized[:-3].replace("_", " ") == table_stem:
                 aliases["id"] = column
     return aliases
 
@@ -690,11 +714,9 @@ def _join_select_sql(question, schema):
         return None
 
     t1, t2 = unique_tables[0], unique_tables[1]
-    cols1 = set(schema[t1])
-    cols2 = set(schema[t2])
     shared_keys = [
         c for c in schema[t1]
-        if c in cols2 and (c.lower().endswith("_id") or c.lower() == "id")
+        if c in set(schema[t2]) and (c.lower().endswith("_id") or c.lower() == "id")
     ]
     if not shared_keys:
         return None
@@ -783,8 +805,10 @@ def _schema_select_sql(question, schema):
         ]
         if len(possible_tables) == 1:
             table = possible_tables[0]
-        elif not possible_tables and len(schema) == 1:
-            table = next(iter(schema))
+        elif not possible_tables:
+            _unmatched_explicit_table(question, schema)
+            if len(schema) == 1:
+                table = next(iter(schema))
     if table is None:
         raise ValueError(
             "Name a table from the active database so the query can be "
@@ -881,7 +905,12 @@ def _schema_select_sql(question, schema):
         projected = []
         if re.search(r"\b(?:only|just|distinct|unique)\b", lowered):
             projected = _mentioned_columns(question, columns)
-        elif not re.search(r"\b(?:all|every|rows|records|where|whose|older|younger|from|order|sort)\b", lowered):
+        elif not re.search(
+            r"\b(?:all|every|rows|records|where|whose|with|having|earning|above|"
+            r"below|greater|less|between|exceeding|over|under|older|younger|"
+            r"from|order|sort)\b",
+            lowered,
+        ):
             # Explicit column list before table name, e.g. "Get name and salary of employees"
             pre_table = re.split(rf"\b(?:from|of|in)\s+{re.escape(table)}\b", lowered, maxsplit=1)[0]
             projected = _mentioned_columns(pre_table, columns)
@@ -992,6 +1021,7 @@ def _normalize_ddl_spec(raw_spec):
         (r"\bauto_increment\b|\bautoincrement\b", "AUTO_INCREMENT"),
         (r"\b(?:string|str)\b", "VARCHAR(255)"),
         (r"\b(?:number|num)\b", "INT"),
+        (r"\binteger\b", "INTEGER"),
     )
     for pattern, repl in replacements:
         spec = re.sub(pattern, repl, spec, flags=re.IGNORECASE)
@@ -1081,6 +1111,20 @@ def _schema_ddl_sql(question, schema):
         return statement
 
     lowered = question.lower()
+    explicit_create_match = re.fullmatch(
+        r"\s*(?:create|make|build)\s+(?:a\s+)?(?:new\s+)?table\s+"
+        r"(?:named?\s+|called\s+)?([A-Za-z_][A-Za-z0-9_]*)"
+        r"\s+(?:with\s+|of\s+)?(?:columns?|colums|cols|fields?)\s*"
+        r"\((.*)\)\s*",
+        question,
+        re.IGNORECASE | re.DOTALL,
+    )
+    if explicit_create_match:
+        table_name, inner = explicit_create_match.groups()
+        if re.search(r";", inner):
+            raise ValueError("Only one schema operation can be drafted at a time.")
+        return f"CREATE TABLE {quote_identifier(table_name)} ({inner.strip()})"
+
     create_match = re.fullmatch(
         r"\s*(?:create|make|build)\s+(?:a\s+)?(?:new\s+)?table\s+"
         r"(?:named?\s+|called\s+)?([A-Za-z_][A-Za-z0-9_]*)"
@@ -1263,6 +1307,24 @@ def _generate_with_rules(question, schema):
     return None
 
 
+def _explicit_table_from_question(question, schema):
+    matches = _table_matches_list(question, schema)
+    if not matches:
+        return None
+    longest = max(length for length, _, _ in matches)
+    tables = {table for length, _, table in matches if length == longest}
+    return next(iter(tables)) if len(tables) == 1 else None
+
+
+def _references_table(sql, table):
+    table_pattern = re.escape(table)
+    return bool(re.search(
+        rf"\b(?:FROM|JOIN)\s+(?:`{table_pattern}`|{table_pattern})(?![\w])",
+        sql,
+        re.IGNORECASE,
+    ))
+
+
 def generate_sql_detailed(
     question,
     schema,
@@ -1302,13 +1364,37 @@ def generate_sql_detailed(
         }
 
     if mode == "neural":
+        _unmatched_explicit_table(question, schema)
         sql = _generate_with_local_transformer(question, schema, model, tokenizer, device, dialect)
+        expected_table = _explicit_table_from_question(question, schema)
+        corrected = False
+        if (
+            expected_table
+            and is_read_only_select(sql)
+            and not _references_table(sql, expected_table)
+        ):
+            sql = _schema_select_sql(question, schema)
+            if sql is None:
+                raise ValueError(
+                    "The local Transformer returned SQL for a different table, "
+                    "and the request could not be safely corrected from the active schema."
+                )
+            corrected = True
         if validator is not None:
             validator(sql)
         return {
             "sql": sql,
-            "engine": "Local PyTorch Transformer (Schema-Grounded)",
-            "explanation": "Generated locally by the schema-conditioned Transformer.",
+            "engine": (
+                "Deterministic Schema Rules (local Transformer correction)"
+                if corrected
+                else "Local PyTorch Transformer (Schema-Grounded)"
+            ),
+            "explanation": (
+                "The Transformer selected a different table, so this query was "
+                "corrected using the active database schema."
+                if corrected
+                else "Generated locally by the schema-conditioned Transformer."
+            ),
             "attempts": 1,
         }
 

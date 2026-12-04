@@ -13,6 +13,7 @@ import torch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from agents import AgentConfig, AgentOrchestrator
 from database.adapter import DatabaseAdapter
 from database.sql_safety import is_read_only_select, parse_generated_write
 from model.llm_engine import DEFAULT_MODELS, list_ollama_models, summarize_results_with_llm
@@ -82,17 +83,17 @@ def _build_llm_config_from_sidebar():
     engine_label = st.sidebar.selectbox(
         "SQL Generation Mode",
         options=[
-            "Auto (LLM -> Rules -> Local Neural)",
-            "External LLM (Gemini / OpenAI / Ollama)",
+            "Auto (Transformer -> Ollama/LLM -> Rules)",
             "Local PyTorch Transformer (Offline)",
+            "External LLM (Gemini / OpenAI / Ollama)",
             "Deterministic Schema Rules",
         ],
         index=0,
     )
     mode_map = {
-        "Auto (LLM -> Rules -> Local Neural)": "auto",
-        "External LLM (Gemini / OpenAI / Ollama)": "llm",
+        "Auto (Transformer -> Ollama/LLM -> Rules)": "auto",
         "Local PyTorch Transformer (Offline)": "neural",
+        "External LLM (Gemini / OpenAI / Ollama)": "llm",
         "Deterministic Schema Rules": "rules",
     }
     mode = mode_map[engine_label]
@@ -271,6 +272,26 @@ def _render_query_results(adapter, sql_query, question, llm_config):
         )
     with col_count:
         st.success(f"{len(results)} row(s) retrieved.")
+    st.session_state["last_result_meta"] = {
+        "row_count": len(results),
+        "columns": list(columns),
+    }
+
+
+def _render_agent_trace(agent_trace):
+    if not agent_trace:
+        return
+    with st.expander(f"Agent Pipeline Trace ({len(agent_trace)} steps)", expanded=False):
+        rows = [
+            {
+                "Agent": entry.agent,
+                "Status": entry.status,
+                "Time (ms)": entry.duration_ms,
+                "Detail": entry.detail,
+            }
+            for entry in agent_trace
+        ]
+        st.dataframe(pd.DataFrame(rows), use_container_width=True)
 
 
 def _render_write_preview_and_apply(adapter, write_sql, key_prefix, state_sql_key=None, state_id_key=None):
@@ -397,56 +418,87 @@ with tab_ask:
     if col_clear.button("Clear Conversation History", use_container_width=True):
         st.session_state["query_history"] = []
         st.session_state.pop("last_generated_result", None)
+        st.session_state.pop("last_orchestrator_response", None)
+        st.session_state.pop("last_result_meta", None)
         st.rerun()
 
     if run_clicked:
         if not question.strip():
             st.warning("Please enter a question.")
         else:
-            with st.spinner("Generating schema-grounded SQL..."):
+            with st.spinner("Running agent pipeline..."):
                 try:
                     schema = adapter.get_schema()
                     rich_schema = adapter.format_rich_schema()
-
-                    def _validator(sql_candidate):
-                        if is_read_only_select(sql_candidate):
-                            adapter.validate_select_sql(sql_candidate)
-                        else:
-                            parse_generated_write(sql_candidate, schema)
-
-                    result = generate_sql_detailed(
+                    fks = adapter.get_foreign_keys()
+                    orchestrator = AgentOrchestrator()
+                    orch_response = orchestrator.run(
                         question=question,
                         schema=schema,
+                        adapter=adapter,
+                        rich_schema=rich_schema,
+                        foreign_keys=fks,
                         model=model,
                         tokenizer=tokenizer,
                         device=device,
                         mode=mode,
                         llm_config=llm_config,
                         dialect=adapter.dialect,
-                        rich_schema=rich_schema,
                         history=st.session_state["query_history"],
-                        validator=_validator,
+                        last_result_meta=st.session_state.get("last_result_meta"),
+                        config=AgentConfig(timeout_seconds=45.0, max_correction_attempts=2),
                     )
-                    st.session_state["last_generated_result"] = {
+                    st.session_state["last_orchestrator_response"] = {
                         "question": question,
-                        **result,
+                        "response": orch_response,
                     }
-                    st.session_state["query_history"].append({
-                        "question": question,
-                        "sql": result["sql"],
-                        "engine": result["engine"],
-                    })
+                    if orch_response.answer_type == "sql" and orch_response.validation_passed:
+                        st.session_state["last_generated_result"] = {
+                            "question": question,
+                            "sql": orch_response.sql,
+                            "engine": orch_response.engine,
+                            "explanation": orch_response.explanation,
+                            "attempts": orch_response.attempts,
+                            "intent": orch_response.intent,
+                            "agent_trace": orch_response.agent_trace,
+                        }
+                        st.session_state["query_history"].append({
+                            "question": question,
+                            "sql": orch_response.sql,
+                            "engine": orch_response.engine,
+                        })
+                    else:
+                        st.session_state.pop("last_generated_result", None)
                 except Exception as error:
                     st.session_state.pop("last_generated_result", None)
-                    st.error(f"Unable to generate SQL: {error}")
+                    st.session_state.pop("last_orchestrator_response", None)
+                    st.error(f"Unable to process prompt: {error}")
+
+    last_orch = st.session_state.get("last_orchestrator_response")
+    if last_orch:
+        orch_res = last_orch["response"]
+        if orch_res.answer_type == "text":
+            st.caption(f"**Intent:** `{orch_res.intent}` | **Engine:** {orch_res.engine}")
+            st.info(orch_res.text_response)
+            _render_agent_trace(orch_res.agent_trace)
+        elif orch_res.answer_type == "clarification":
+            st.caption(f"**Intent:** `{orch_res.intent}`")
+            st.warning(orch_res.text_response)
+            _render_agent_trace(orch_res.agent_trace)
+        elif orch_res.answer_type == "error":
+            st.caption(f"**Intent:** `{orch_res.intent}` | **Engine:** {orch_res.engine}")
+            st.error(orch_res.text_response)
+            _render_agent_trace(orch_res.agent_trace)
 
     last_res = st.session_state.get("last_generated_result")
     if last_res:
-        meta_cols = st.columns([3, 1])
+        meta_cols = st.columns([2, 2, 1])
         meta_cols[0].caption(f"**Engine:** {last_res['engine']}")
-        meta_cols[1].caption(f"**Attempts:** {last_res['attempts']}")
+        meta_cols[1].caption(f"**Intent:** `{last_res.get('intent', 'text_to_sql')}` | **Validated:** Yes")
+        meta_cols[2].caption(f"**Attempts:** {last_res['attempts']}")
         if last_res.get("explanation"):
             st.caption(f"**Explanation:** {last_res['explanation']}")
+        _render_agent_trace(last_res.get("agent_trace"))
 
         edited_sql = st.text_area(
             "Generated SQL (editable)",
@@ -755,6 +807,20 @@ with tab_lab:
                 st.dataframe(pd.DataFrame(cat_rows), use_container_width=True)
         else:
             st.info("Run `python main.py evaluate` to generate validation accuracy metrics.")
+
+    st.divider()
+    st.subheader("Supported Capabilities: Local Transformer vs External LLM / Ollama")
+    cap_rows = [
+        {"Category": "Single-table SELECT / DISTINCT / column projections", "Custom Transformer": "Supported", "LLM / Ollama": "Supported"},
+        {"Category": "Filters (=, !=, >, <, >=, <=, BETWEEN, IN, LIKE, NULL, AND/OR)", "Custom Transformer": "Supported", "LLM / Ollama": "Supported"},
+        {"Category": "Aggregations, GROUP BY, HAVING, ORDER BY, LIMIT", "Custom Transformer": "Supported", "LLM / Ollama": "Supported"},
+        {"Category": "2-table INNER JOINs & scalar/IN subqueries", "Custom Transformer": "Supported", "LLM / Ollama": "Supported"},
+        {"Category": "Single-row INSERT / conditional UPDATE / DELETE / simple DDL", "Custom Transformer": "Supported", "LLM / Ollama": "Supported"},
+        {"Category": "Follow-up refinements (with active table/filter context)", "Custom Transformer": "Supported via Schema/Context", "LLM / Ollama": "Supported"},
+        {"Category": "Multi-CTE / window functions / complex multi-hop joins", "Custom Transformer": "Requires LLM / Ollama", "LLM / Ollama": "Supported"},
+        {"Category": "General non-SQL questions & rich result narrative", "Custom Transformer": "Routed away (No SQL)", "LLM / Ollama": "Supported"},
+    ]
+    st.dataframe(pd.DataFrame(cap_rows), use_container_width=True)
 
     st.divider()
     st.subheader("Compare Engines Side-by-Side")

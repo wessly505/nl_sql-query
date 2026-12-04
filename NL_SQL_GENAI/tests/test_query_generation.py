@@ -1,3 +1,4 @@
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,7 +11,12 @@ from database.adapter import DatabaseAdapter
 from database.mysql_db import _parse_generated_write, is_read_only_select
 from database.setup_db import setup_database
 from model.grounding import build_schema_prompt_and_bindings, reconstruct_sql
-from model.query_generator import _delete_sql, _top_products_sql, generate_sql
+from model.query_generator import (
+    _delete_sql,
+    _top_products_sql,
+    generate_sql,
+    generate_sql_detailed,
+)
 from model.transformer import Transformer
 from tokenizer.custom_tokenizer import CustomTokenizer
 
@@ -82,7 +88,7 @@ class TopProductsQueryTests(unittest.TestCase):
         self.assertEqual(operation["changes"], {"sales": 15000})
         self.assertEqual(
             operation["conditions"],
-            {"product_name": ("product_name", "Laptop")},
+            {"product_name": ("product_name", "=", "Laptop")},
         )
 
     def test_parses_single_row_insert(self):
@@ -102,6 +108,7 @@ class TopProductsQueryTests(unittest.TestCase):
             "UPDATE products SET sales = 0",
             "DELETE FROM products",
             "DELETE FROM products WHERE unknown_column = 1",
+            "DELETE FROM products WHERE product_id = 7 OR sales < 10",
             "UPDATE products SET sales = 0 WHERE product_id = 1; DELETE FROM products",
             "UPDATE products SET sales = (SELECT MAX(sales) FROM products) WHERE product_id = 1",
             "UPDATE unknown_table SET sales = 1 WHERE product_id = 1",
@@ -125,8 +132,68 @@ class TopProductsQueryTests(unittest.TestCase):
         self.assertEqual(operation["table"], "products")
         self.assertEqual(
             operation["conditions"],
-            {"product_id": ("product_id", 7)},
+            {"product_id": ("product_id", "=", 7)},
         )
+
+    def test_previews_and_applies_comparison_delete(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_file = Path(tmpdir) / "comparison_delete.db"
+            connection = sqlite3.connect(db_file)
+            try:
+                connection.execute(
+                    "CREATE TABLE employees (employee_id INTEGER PRIMARY KEY, salary REAL)"
+                )
+                connection.executemany(
+                    "INSERT INTO employees (employee_id, salary) VALUES (?, ?)",
+                    [(1, 400), (2, 500), (3, 600)],
+                )
+                connection.commit()
+            finally:
+                connection.close()
+
+            adapter = DatabaseAdapter(backend="sqlite", sqlite_path=db_file)
+            schema = {"employees": ["employee_id", "salary"]}
+            operation, matched_rows = adapter.preview_generated_write(
+                "DELETE FROM employees WHERE salary < 500",
+                schema,
+            )
+
+            self.assertEqual(matched_rows, 1)
+            self.assertEqual(
+                operation["conditions"],
+                {"salary": ("salary", "<", 500)},
+            )
+            affected = adapter.execute_generated_write(operation)
+            self.assertEqual(affected, 1)
+
+            _, remaining_rows = adapter.execute_query(
+                "SELECT salary FROM employees ORDER BY salary"
+            )
+            self.assertEqual(remaining_rows, [(500.0,), (600.0,)])
+
+    @patch("database.mysql_db.get_connection")
+    def test_mysql_comparison_delete_uses_bound_values(self, get_connection):
+        connection = get_connection.return_value
+        connection.cursor.return_value.fetchone.return_value = (1,)
+        connection.cursor.return_value.rowcount = 1
+        schema = {"employees": ["employee_id", "salary"]}
+        sql = "DELETE FROM employees WHERE salary < 500"
+
+        operation, matched_rows = mysql_db.preview_generated_write(sql, schema)
+        affected = mysql_db.execute_generated_write(operation)
+
+        cursor = connection.cursor.return_value
+        self.assertEqual(matched_rows, 1)
+        self.assertEqual(affected, 1)
+        self.assertEqual(
+            cursor.execute.call_args_list[0].args,
+            ("SELECT COUNT(*) FROM `employees` WHERE `salary` < %s", (500,)),
+        )
+        self.assertEqual(
+            cursor.execute.call_args_list[1].args,
+            ("DELETE FROM `employees` WHERE `salary` < %s", (500,)),
+        )
+        connection.commit.assert_called_once()
 
     @patch("database.mysql_db.get_connection")
     def test_editor_update_uses_bound_values_and_primary_key(self, get_connection):
@@ -280,7 +347,7 @@ class SchemaAwareSelectTests(unittest.TestCase):
         self.assertIn("`customers`.`customer_id` = `orders`.`customer_id`", sql)
 
     def test_rejects_unknown_table(self):
-        with self.assertRaisesRegex(ValueError, "Name a table"):
+        with self.assertRaisesRegex(ValueError, "invoices.*active database schema"):
             generate_sql("Show all invoices", self.schema, None, None, None, llm_config={})
 
     def test_natural_language_schema_operation_is_converted_to_sql(self):
@@ -488,6 +555,7 @@ class DeleteQueryTests(unittest.TestCase):
     def test_delete_prompt_does_not_call_untrained_model(self):
         class UnexpectedModel:
             def generate(self, *args, **kwargs):
+                del args, kwargs
                 raise AssertionError("The model should not generate DELETE SQL.")
 
         query = generate_sql(
@@ -502,6 +570,35 @@ class DeleteQueryTests(unittest.TestCase):
 
 
 class GenAIGroundingAndRepairTests(unittest.TestCase):
+    @patch(
+        "model.query_generator._generate_with_local_transformer",
+        return_value="SELECT * FROM `jeno`",
+    )
+    def test_local_transformer_cannot_override_explicit_schema_table(self, _generate):
+        result = generate_sql_detailed(
+            "Show all employees",
+            {"employees": ["employee_id", "name"]},
+            mode="neural",
+            llm_config={},
+        )
+
+        self.assertEqual(result["sql"], "SELECT * FROM `employees`")
+        self.assertEqual(
+            result["engine"],
+            "Deterministic Schema Rules (local Transformer correction)",
+        )
+
+    @patch("model.query_generator._generate_with_local_transformer")
+    def test_local_transformer_rejects_table_missing_from_active_schema(self, generate):
+        with self.assertRaisesRegex(ValueError, "Requested table 'employees'"):
+            generate_sql_detailed(
+                "Show all employees",
+                {"jeno": ["id"]},
+                mode="neural",
+                llm_config={},
+            )
+        generate.assert_not_called()
+
     def test_grounding_roundtrip_on_unseen_schema(self):
         schema = {"patients": ["patient_id", "name", "ward", "bill_amount"]}
         question = "Show patients where ward = 'ICU' and bill_amount > 25000"
@@ -514,6 +611,44 @@ class GenAIGroundingAndRepairTests(unittest.TestCase):
 
         reconstructed = reconstruct_sql(tgt, bindings, quote_identifiers=True)
         self.assertEqual(reconstructed, sql)
+
+    def test_grounding_handles_plural_columns_prefixes_and_implicit_limits(self):
+        schema = {
+            "employees": [
+                "employee_id", "name", "age", "department", "salary", "city",
+            ],
+        }
+        question = "List names and salaries of employees earning between 45000 and 80000"
+        sql = (
+            "SELECT `name`, `salary` FROM `employees` "
+            "WHERE `salary` BETWEEN 45000 AND 80000"
+        )
+        source, target, _ = build_schema_prompt_and_bindings(question, schema, sql=sql)
+        self.assertNotIn("salaries", source)
+        self.assertNotIn("names", source)
+        self.assertNotIn("salary", target)
+        self.assertNotIn("name", target)
+
+        prefix_source, prefix_target, prefix_bindings = build_schema_prompt_and_bindings(
+            "Show employees whose name starts with A",
+            schema,
+            sql="SELECT * FROM `employees` WHERE `name` LIKE 'A%'",
+        )
+        prefix_token = prefix_bindings.str_to_token["A%"]
+        self.assertIn(prefix_token, prefix_source)
+        self.assertIn(prefix_token, prefix_target)
+
+        _, aggregate_target, _ = build_schema_prompt_and_bindings(
+            "Which department has the highest maximum salary?",
+            schema,
+            sql=(
+                "SELECT `department`, MAX(`salary`) AS max_salary "
+                "FROM `employees` GROUP BY `department` "
+                "ORDER BY max_salary DESC LIMIT 1"
+            ),
+        )
+        self.assertIn("LIMIT 1", aggregate_target)
+        self.assertNotIn("<num_", aggregate_target)
 
     def test_reconstruct_rejects_unresolved_placeholders(self):
         _, _, bindings = build_schema_prompt_and_bindings(

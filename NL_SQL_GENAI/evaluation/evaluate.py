@@ -150,7 +150,7 @@ def evaluate(test_path=None, beam_size=3, verbose=False):
             source_tensor,
             sos_id=sos_id,
             eos_id=eos_id,
-            max_len=120,
+            max_len=140,
             beam_size=beam_size,
         )
         pred_canonical = tokenizer.decode(generated.cpu().tolist())

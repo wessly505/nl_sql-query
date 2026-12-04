@@ -141,13 +141,68 @@ def parse_write_conditions(conditions, column_map):
             raise ValueError(f"Repeated condition column: {column}")
         parsed[column_key] = (
             column_map[column_key],
+            "=",
             sql_value(match.group(2)),
         )
         remaining = remaining[match.end():]
 
     if not parsed:
-        raise ValueError("An UPDATE or DELETE must include at least one WHERE condition.")
+        raise ValueError("An UPDATE must include at least one WHERE condition.")
     return parsed
+
+
+def parse_delete_conditions(conditions, column_map):
+    """Parse simple comparison conditions joined with AND for a DELETE."""
+    condition_pattern = re.compile(
+        rf"\s*({_SQL_IDENTIFIER})\s*(<=|>=|<>|!=|=|<|>)\s*({_SQL_LITERAL})"
+        rf"(?:\s+AND\s+|$)",
+        re.IGNORECASE,
+    )
+    parsed = {}
+    remaining = conditions
+    while remaining.strip():
+        match = condition_pattern.match(remaining)
+        if not match:
+            raise ValueError(
+                "DELETE conditions must use simple column comparisons joined with AND."
+            )
+        column = unquote_identifier(match.group(1))
+        column_key = column.lower()
+        if column_key not in column_map:
+            raise ValueError(f"Unknown condition column: {column}")
+        if column_key in parsed:
+            raise ValueError(f"Repeated condition column: {column}")
+        parsed[column_key] = (
+            column_map[column_key],
+            match.group(2),
+            sql_value(match.group(3)),
+        )
+        remaining = conditions[match.end():]
+
+    if not parsed:
+        raise ValueError("A DELETE must include at least one WHERE condition.")
+    return parsed
+
+
+def build_write_where_clause(conditions, placeholder):
+    """Build a parameterized AND-only WHERE clause from validated write conditions."""
+    if placeholder not in {"?", "%s"}:
+        raise ValueError("Unsupported SQL parameter placeholder.")
+
+    clauses = []
+    parameters = []
+    allowed_operators = {"=", "<", "<=", ">", ">=", "<>", "!="}
+    for column, operator, value in conditions.values():
+        if operator not in allowed_operators:
+            raise ValueError(f"Unsupported write condition operator: {operator}")
+        clauses.append(
+            f"{quote_identifier(column)} {operator} {placeholder}"
+        )
+        parameters.append(value)
+
+    if not clauses:
+        raise ValueError("At least one write condition is required.")
+    return " AND ".join(clauses), tuple(parameters)
 
 
 def parse_generated_write(query, schema):
@@ -308,7 +363,7 @@ def parse_generated_write(query, schema):
             unquote_identifier(raw_table),
             [],
         )
-        parsed_conditions = parse_write_conditions(conditions, column_map)
+        parsed_conditions = parse_delete_conditions(conditions, column_map)
         return {
             "operation": "DELETE",
             "table": table,

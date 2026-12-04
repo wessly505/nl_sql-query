@@ -15,8 +15,20 @@ def _table_aliases(table):
 def _column_aliases(column):
     lowered = column.lower()
     aliases = {lowered, lowered.replace("_", " ")}
+    if lowered.endswith("y"):
+        aliases.add(lowered[:-1] + "ies")
+    elif not lowered.endswith("s"):
+        aliases.add(lowered + "s")
     if lowered.endswith("_id"):
         aliases.add(lowered[:-3] + " id")
+    if lowered == "salary":
+        aliases.update({"pay", "paid", "wage", "wages", "compensation"})
+    elif lowered == "department":
+        aliases.update({"dept", "departments"})
+    elif lowered == "price":
+        aliases.update({"cost", "costs"})
+    elif lowered == "amount":
+        aliases.update({"total", "amounts"})
     return aliases
 
 
@@ -65,12 +77,21 @@ def _extract_unquoted_string_cues(question, schema, occupied_ranges):
         "the", "a", "an", "each", "every", "all", "table", "row", "rows",
         "descending", "ascending", "desc", "asc", "order", "sort", "group",
         "limit", "null", "not", "and", "or", "between", "where", "with",
+        "average", "mean", "highest", "lowest", "maximum", "minimum",
     } | all_schema_words
 
     cues = []
+    prefix_pattern = (
+        r"\b(?:starts?|begins?)\s+with\s+([A-Za-z0-9])\b"
+    )
+    for match in re.finditer(prefix_pattern, question, re.IGNORECASE):
+        start, end = match.span(1)
+        if not any(not (end <= s or start >= e) for s, e in occupied_ranges):
+            cues.append((start, end, f"{match.group(1)}%"))
+
     patterns = (
-        r"\b(?:from|city|named|called)\s+(?:the\s+)?([A-Za-z][A-Za-z0-9_.'-]{1,30}?)(?=\s+(?:and|or|order|sort|group|limit|with|where)\b|[.,;]|$)",
-        r"\b(?:in)\s+(?:the\s+)?([A-Za-z][A-Za-z0-9_.'-]{1,30})\s+(?:department|team|category|city|status)\b",
+        r"\b(?:from|city|named|called|located\s+in|based\s+in)\s+(?:the\s+)?([A-Za-z][A-Za-z0-9_.'-]{1,30}?)(?=\s+(?:and|or|order|sort|group|limit|with|where)\b|[.,;]|$)",
+        r"\b(?:in)\s+(?:the\s+)?([A-Za-z][A-Za-z0-9_.'-]{1,30})\s+(?:department|team|category|city|status|ward|genre)\b",
         r"\b(?:equals?|equal\s+to|is|=)\s+(?:to\s+)?([A-Za-z][A-Za-z0-9_.'-]{1,30}?)(?=\s+(?:and|or|order|sort|group|limit|where)\b|[.,;]|$)",
     )
     for pattern in patterns:
@@ -88,8 +109,6 @@ def _extract_unquoted_string_cues(question, schema, occupied_ranges):
 def build_schema_prompt_and_bindings(question, schema, dialect="sqlite", sql=None):
     """Delexicalize question (and optional gold SQL) against schema into canonical tokens."""
     bindings = GroundingBindings()
-    lowered_q = question.lower()
-    lowered_sql = sql.lower() if sql else ""
 
     # 1. Rank tables: matched in question/sql first, then remaining tables
     table_alias_map = {}
@@ -253,13 +272,9 @@ def _delexicalize_sql(sql, bindings):
         s, e = match.span()
         val = match.group(1).replace("''", "'")
         existing = next((k for k in bindings.str_to_token if k.lower() == val.lower()), None)
-        if existing is None:
-            tok = f"<str_{len(bindings.str_to_token)}>"
-            bindings.str_to_token[val] = tok
-            bindings.token_to_str[tok] = val
-            existing = val
-        replacements.append((s, e, bindings.str_to_token[existing]))
-        occupied.append((s, e))
+        if existing is not None:
+            replacements.append((s, e, bindings.str_to_token[existing]))
+            occupied.append((s, e))
 
     # Numbers
     for match in re.finditer(r"(?<!\w)[+-]?\d+(?:\.\d+)?(?!\w)", sql):
@@ -267,12 +282,9 @@ def _delexicalize_sql(sql, bindings):
         if any(not (e <= os_ or s >= oe_) for os_, oe_ in occupied):
             continue
         raw_num = match.group(0)
-        if raw_num not in bindings.num_to_token:
-            tok = f"<num_{len(bindings.num_to_token)}>"
-            bindings.num_to_token[raw_num] = tok
-            bindings.token_to_num[tok] = raw_num
-        replacements.append((s, e, bindings.num_to_token[raw_num]))
-        occupied.append((s, e))
+        if raw_num in bindings.num_to_token:
+            replacements.append((s, e, bindings.num_to_token[raw_num]))
+            occupied.append((s, e))
 
     # Table and column identifiers (handle backticks too)
     ident_map = {}

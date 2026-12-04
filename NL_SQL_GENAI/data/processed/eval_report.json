@@ -1,77 +1,131 @@
 {
   "dataset": "C:\\nl_sql query\\NL_SQL_GENAI\\data\\raw\\val.jsonl",
-  "total_examples": 208,
-  "canonical_exact_match_pct": 100.0,
-  "reconstructed_exact_match_pct": 98.56,
+  "total_examples": 979,
+  "canonical_exact_match_pct": 97.24,
+  "reconstructed_exact_match_pct": 93.97,
   "valid_sql_rate_pct": 100.0,
-  "execution_accuracy_pct": 100.0,
-  "select_examples_evaluated": 179,
+  "execution_accuracy_pct": 97.53,
+  "select_examples_evaluated": 892,
   "categories": {
     "aggregate": {
-      "total": 14,
+      "total": 81,
       "exact_match_pct": 100.0,
       "exec_accuracy_pct": 100.0
     },
     "ddl": {
-      "total": 8,
+      "total": 30,
       "exact_match_pct": 100.0,
       "exec_accuracy_pct": null
     },
     "delete": {
-      "total": 6,
+      "total": 15,
       "exact_match_pct": 100.0,
       "exec_accuracy_pct": null
     },
     "distinct": {
-      "total": 4,
+      "total": 18,
       "exact_match_pct": 100.0,
       "exec_accuracy_pct": 100.0
     },
     "filter": {
-      "total": 101,
-      "exact_match_pct": 97.03,
-      "exec_accuracy_pct": 100.0
+      "total": 504,
+      "exact_match_pct": 95.63,
+      "exec_accuracy_pct": 97.22
     },
     "filter_compound": {
-      "total": 12,
-      "exact_match_pct": 100.0,
-      "exec_accuracy_pct": 100.0
+      "total": 39,
+      "exact_match_pct": 92.31,
+      "exec_accuracy_pct": 92.31
     },
     "group_by": {
-      "total": 13,
+      "total": 54,
       "exact_match_pct": 100.0,
       "exec_accuracy_pct": 100.0
     },
     "insert": {
-      "total": 6,
+      "total": 15,
       "exact_match_pct": 100.0,
       "exec_accuracy_pct": null
     },
     "join": {
-      "total": 2,
-      "exact_match_pct": 100.0,
-      "exec_accuracy_pct": 100.0
+      "total": 8,
+      "exact_match_pct": 75.0,
+      "exec_accuracy_pct": 75.0
     },
     "order_limit": {
-      "total": 19,
-      "exact_match_pct": 100.0,
-      "exec_accuracy_pct": 100.0
+      "total": 105,
+      "exact_match_pct": 97.14,
+      "exec_accuracy_pct": 97.14
     },
     "select_all": {
-      "total": 8,
+      "total": 30,
       "exact_match_pct": 100.0,
       "exec_accuracy_pct": 100.0
     },
     "select_cols": {
-      "total": 6,
+      "total": 24,
       "exact_match_pct": 100.0,
       "exec_accuracy_pct": 100.0
     },
+    "subquery": {
+      "total": 29,
+      "exact_match_pct": 0.0,
+      "exec_accuracy_pct": 100.0
+    },
     "update": {
-      "total": 9,
+      "total": 27,
       "exact_match_pct": 100.0,
       "exec_accuracy_pct": null
     }
   },
-  "sample_failures": []
+  "sample_failures": [
+    {
+      "category": "filter",
+      "question": "Find employees where name contains 'Vik'",
+      "expected": "SELECT * FROM `employees` WHERE `name` LIKE '%Vik%'",
+      "predicted": "SELECT * FROM `employees` WHERE `name` LIKE '%Aru%'"
+    },
+    {
+      "category": "join",
+      "question": "Show patients name and admissions charge",
+      "expected": "SELECT `patients`.`name`, `admissions`.`charge` FROM `admissions` INNER JOIN `patients` ON `admissions`.`patient_id` = `patients`.`patient_id`",
+      "predicted": "SELECT `patients`.`charge`, `admissions`.`patient_id` FROM `patients` INNER JOIN `patients` ON `admissions`.`name` = `patients`.`age`"
+    },
+    {
+      "category": "order_limit",
+      "question": "Order patients from highest to lowest bill_amount",
+      "expected": "SELECT * FROM `patients` ORDER BY `bill_amount` DESC",
+      "predicted": "SELECT * FROM `patients` ORDER BY `bill_amount` ASC"
+    },
+    {
+      "category": "order_limit",
+      "question": "Order patients from lowest to highest bill_amount",
+      "expected": "SELECT * FROM `patients` ORDER BY `bill_amount` ASC",
+      "predicted": "SELECT * FROM `patients` ORDER BY `bill_amount` DESC"
+    },
+    {
+      "category": "filter",
+      "question": "Which vehicles belong to Diesel fuel_type",
+      "expected": "SELECT * FROM `vehicles` WHERE `fuel_type` = 'Diesel'",
+      "predicted": "SELECT * FROM `vehicles` WHERE `fuel_type` = 'Travel'"
+    },
+    {
+      "category": "filter_compound",
+      "question": "Find employees in IT department or Finance department",
+      "expected": "SELECT * FROM `employees` WHERE `department` = 'IT' OR `department` = 'Finance'",
+      "predicted": "SELECT * FROM `employees` WHERE `department` = 'IT' OR `department` = 'Audio'"
+    },
+    {
+      "category": "filter",
+      "question": "Find patients where name contains 'Ana'",
+      "expected": "SELECT * FROM `patients` WHERE `name` LIKE '%Ana%'",
+      "predicted": "SELECT * FROM `patients` WHERE `name` LIKE '%Aru%'"
+    },
+    {
+      "category": "filter",
+      "question": "Which patients belong to ICU ward",
+      "expected": "SELECT * FROM `patients` WHERE `ward` = 'ICU'",
+      "predicted": "SELECT * FROM `patients` WHERE `ward` = 'Delivered'"
+    }
+  ]
 }

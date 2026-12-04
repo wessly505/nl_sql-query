@@ -4,16 +4,10 @@ import mysql.connector
 from mysql.connector import Error
 
 from database.sql_safety import (
-    _SQL_IDENTIFIER,
-    _SQL_LITERAL,
+    build_write_where_clause,
     is_read_only_select,
     parse_generated_write as _parse_generated_write,
-    parse_write_conditions as _parse_write_conditions,
     quote_identifier,
-    resolve_schema_names as _schema_name,
-    split_sql_list as _split_sql_list,
-    sql_value as _sql_value,
-    unquote_identifier as _unquote_identifier,
 )
 
 
@@ -237,6 +231,26 @@ def delete_table_row(table, key_values):
         connection.close()
 
 
+def _delete_generated_rows(table, conditions):
+    table_sql = quote_identifier(table)
+    where_clause, parameters = build_write_where_clause(conditions, "%s")
+    connection = get_connection()
+    try:
+        cursor = connection.cursor()
+        cursor.execute(
+            f"DELETE FROM {table_sql} WHERE {where_clause}",
+            parameters,
+        )
+        affected = cursor.rowcount
+        connection.commit()
+        return affected
+    except Error:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
 def preview_generated_write(query, schema):
     operation = _parse_generated_write(query, schema)
     if operation["operation"] == "INSERT":
@@ -249,11 +263,7 @@ def preview_generated_write(query, schema):
 
     table_sql = quote_identifier(operation["table"])
     conditions = operation["conditions"]
-    where_clause = " AND ".join(
-        f"{quote_identifier(column)} = %s"
-        for column, _ in conditions.values()
-    )
-    parameters = tuple(value for _, value in conditions.values())
+    where_clause, parameters = build_write_where_clause(conditions, "%s")
     connection = get_connection()
     try:
         cursor = connection.cursor()
@@ -285,12 +295,15 @@ def execute_generated_write(operation):
             raise
         finally:
             connection.close()
+    if operation["operation"] == "DELETE":
+        return _delete_generated_rows(
+            operation["table"],
+            operation["conditions"],
+        )
     conditions = {
         column: value
-        for column, value in operation["conditions"].values()
+        for column, _, value in operation["conditions"].values()
     }
-    if operation["operation"] == "DELETE":
-        return delete_table_row(operation["table"], conditions)
     return update_table_row(
         operation["table"],
         conditions,

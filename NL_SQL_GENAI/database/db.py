@@ -2,6 +2,7 @@ import sqlite3
 from pathlib import Path
 
 from database.sql_safety import (
+    build_write_where_clause,
     is_read_only_select,
     parse_generated_write,
     quote_identifier,
@@ -80,7 +81,12 @@ def get_database_table_metadata(db_path=None):
         for table in tables:
             cursor.execute(f"PRAGMA table_info({quote_identifier(table)})")
             cols = []
-            for cid, name, col_type, notnull, default_val, pk in cursor.fetchall():
+            for row in cursor.fetchall():
+                name = row[1]
+                col_type = row[2]
+                notnull = row[3]
+                default_val = row[4]
+                pk = row[5]
                 cols.append({
                     "name": name,
                     "data_type": (col_type or "text").lower(),
@@ -228,13 +234,10 @@ def preview_generated_write(query, schema, db_path=None):
 
     table_sql = quote_identifier(operation["table"])
     conditions = operation["conditions"]
-    where_clause = " AND ".join(
-        f"{quote_identifier(column)} = ?"
-        for column, _ in conditions.values()
-    )
+    where_clause, parameters = build_write_where_clause(conditions, "?")
     params = tuple(
         float(value) if type(value).__name__ == "Decimal" else value
-        for _, value in conditions.values()
+        for value in parameters
     )
     connection = get_connection(db_path)
     try:
@@ -244,6 +247,31 @@ def preview_generated_write(query, schema, db_path=None):
             params,
         )
         return operation, cursor.fetchone()[0]
+    finally:
+        connection.close()
+
+
+def _delete_generated_rows(table, conditions, db_path=None):
+    table_sql = quote_identifier(table)
+    where_clause, parameters = build_write_where_clause(conditions, "?")
+    params = tuple(
+        float(value) if type(value).__name__ == "Decimal" else value
+        for value in parameters
+    )
+
+    connection = get_connection(db_path)
+    try:
+        cursor = connection.cursor()
+        cursor.execute(
+            f"DELETE FROM {table_sql} WHERE {where_clause}",
+            params,
+        )
+        affected = cursor.rowcount
+        connection.commit()
+        return affected
+    except Exception:
+        connection.rollback()
+        raise
     finally:
         connection.close()
 
@@ -268,12 +296,16 @@ def execute_generated_write(operation, db_path=None):
         finally:
             connection.close()
 
+    if operation["operation"] == "DELETE":
+        return _delete_generated_rows(
+            operation["table"],
+            operation["conditions"],
+            db_path=db_path,
+        )
     conditions = {
         column: value
-        for column, value in operation["conditions"].values()
+        for column, _, value in operation["conditions"].values()
     }
-    if operation["operation"] == "DELETE":
-        return delete_table_row(operation["table"], conditions, db_path=db_path)
     return update_table_row(
         operation["table"],
         conditions,
