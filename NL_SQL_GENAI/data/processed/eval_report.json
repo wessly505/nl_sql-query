@@ -1,10 +1,13 @@
 {
   "dataset": "C:\\nl_sql query\\NL_SQL_GENAI\\data\\raw\\val.jsonl",
-  "total_examples": 979,
-  "canonical_exact_match_pct": 97.24,
+  "total_examples": 995,
+  "sql_examples_evaluated": 979,
+  "database_qa_examples_evaluated": 16,
+  "database_qa_exact_match_pct": 87.5,
+  "canonical_exact_match_pct": 97.04,
   "reconstructed_exact_match_pct": 93.97,
   "valid_sql_rate_pct": 100.0,
-  "execution_accuracy_pct": 97.53,
+  "execution_accuracy_pct": 96.75,
   "select_examples_evaluated": 892,
   "categories": {
     "aggregate": {
@@ -30,7 +33,7 @@
     "filter": {
       "total": 504,
       "exact_match_pct": 95.63,
-      "exec_accuracy_pct": 97.22
+      "exec_accuracy_pct": 96.23
     },
     "filter_compound": {
       "total": 39,
@@ -49,13 +52,13 @@
     },
     "join": {
       "total": 8,
-      "exact_match_pct": 75.0,
-      "exec_accuracy_pct": 75.0
+      "exact_match_pct": 87.5,
+      "exec_accuracy_pct": 87.5
     },
     "order_limit": {
       "total": 105,
-      "exact_match_pct": 97.14,
-      "exec_accuracy_pct": 97.14
+      "exact_match_pct": 96.19,
+      "exec_accuracy_pct": 96.19
     },
     "select_all": {
       "total": 30,
@@ -70,7 +73,7 @@
     "subquery": {
       "total": 29,
       "exact_match_pct": 0.0,
-      "exec_accuracy_pct": 100.0
+      "exec_accuracy_pct": 93.1
     },
     "update": {
       "total": 27,
@@ -78,53 +81,59 @@
       "exec_accuracy_pct": null
     }
   },
+  "database_qa_categories": {
+    "database_qa": {
+      "total": 16,
+      "exact_match_pct": 87.5
+    }
+  },
   "sample_failures": [
     {
-      "category": "filter",
-      "question": "Find employees where name contains 'Vik'",
-      "expected": "SELECT * FROM `employees` WHERE `name` LIKE '%Vik%'",
-      "predicted": "SELECT * FROM `employees` WHERE `name` LIKE '%Aru%'"
+      "category": "database_qa",
+      "question": "What constraint links a row to a key in another table?",
+      "expected": "A foreign key references a key in another table to connect related rows and help enforce referential integrity.",
+      "predicted": "a primary key uniquely identifies each row in a table and cannot contain duplicate or null values."
     },
     {
-      "category": "join",
-      "question": "Show patients name and admissions charge",
-      "expected": "SELECT `patients`.`name`, `admissions`.`charge` FROM `admissions` INNER JOIN `patients` ON `admissions`.`patient_id` = `patients`.`patient_id`",
-      "predicted": "SELECT `patients`.`charge`, `admissions`.`patient_id` FROM `patients` INNER JOIN `patients` ON `admissions`.`name` = `patients`.`age`"
-    },
-    {
-      "category": "order_limit",
-      "question": "Order patients from highest to lowest bill_amount",
-      "expected": "SELECT * FROM `patients` ORDER BY `bill_amount` DESC",
-      "predicted": "SELECT * FROM `patients` ORDER BY `bill_amount` ASC"
-    },
-    {
-      "category": "order_limit",
-      "question": "Order patients from lowest to highest bill_amount",
-      "expected": "SELECT * FROM `patients` ORDER BY `bill_amount` ASC",
-      "predicted": "SELECT * FROM `patients` ORDER BY `bill_amount` DESC"
+      "category": "database_qa",
+      "question": "What happens to rows when a query groups them?",
+      "expected": "GROUP BY collects rows with the same values in selected columns so aggregate functions can summarize each group.",
+      "predicted": "a database schema describes the structure of a database, including tables, columns, data types, and relationships."
     },
     {
       "category": "filter",
-      "question": "Which vehicles belong to Diesel fuel_type",
-      "expected": "SELECT * FROM `vehicles` WHERE `fuel_type` = 'Diesel'",
-      "predicted": "SELECT * FROM `vehicles` WHERE `fuel_type` = 'Travel'"
-    },
-    {
-      "category": "filter_compound",
-      "question": "Find employees in IT department or Finance department",
-      "expected": "SELECT * FROM `employees` WHERE `department` = 'IT' OR `department` = 'Finance'",
-      "predicted": "SELECT * FROM `employees` WHERE `department` = 'IT' OR `department` = 'Audio'"
-    },
-    {
-      "category": "filter",
-      "question": "Find patients where name contains 'Ana'",
-      "expected": "SELECT * FROM `patients` WHERE `name` LIKE '%Ana%'",
-      "predicted": "SELECT * FROM `patients` WHERE `name` LIKE '%Aru%'"
+      "question": "Find vehicles that are not in Hybrid fuel_type",
+      "expected": "SELECT * FROM `vehicles` WHERE `fuel_type` <> 'Hybrid'",
+      "predicted": "SELECT * FROM `vehicles` WHERE `fuel_type` <> 'A'"
     },
     {
       "category": "filter",
       "question": "Which patients belong to ICU ward",
       "expected": "SELECT * FROM `patients` WHERE `ward` = 'ICU'",
+      "predicted": "SELECT * FROM `patients` WHERE `ward` = 'Cancelled'"
+    },
+    {
+      "category": "join",
+      "question": "Show patients name and admissions charge",
+      "expected": "SELECT `patients`.`name`, `admissions`.`charge` FROM `admissions` INNER JOIN `patients` ON `admissions`.`patient_id` = `patients`.`patient_id`",
+      "predicted": "SELECT `patients`.`charge`, `admissions`.`patient_id` FROM `admissions` INNER JOIN `patients` ON `admissions`.`name` = `patients`.`age`"
+    },
+    {
+      "category": "filter",
+      "question": "Find vehicles in Diesel fuel_type",
+      "expected": "SELECT * FROM `vehicles` WHERE `fuel_type` = 'Diesel'",
+      "predicted": "SELECT * FROM `vehicles` WHERE `fuel_type` = 'B'"
+    },
+    {
+      "category": "order_limit",
+      "question": "Sort the patients table from least to most bill_amount",
+      "expected": "SELECT * FROM `patients` ORDER BY `bill_amount` ASC",
+      "predicted": "SELECT * FROM `patients` ORDER BY `bill_amount` DESC"
+    },
+    {
+      "category": "filter",
+      "question": "Which patients belong to Cardiology ward",
+      "expected": "SELECT * FROM `patients` WHERE `ward` = 'Cardiology'",
       "predicted": "SELECT * FROM `patients` WHERE `ward` = 'Delivered'"
     }
   ]

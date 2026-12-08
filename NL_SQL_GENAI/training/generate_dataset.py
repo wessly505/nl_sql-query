@@ -232,6 +232,40 @@ CUSTOM_TRAINING_EXAMPLES = [
     },
 ]
 
+POSITIONAL_INSERT_SCHEMA = {
+    "students": ["student_id", "name", "age", "gender"],
+}
+_POSITIONAL_INSERT_ROWS = [
+    (5, "Evangeline", 25, "female"),
+    (6, "David", 50, "male"),
+    (7, "Charlie", 30, "male"),
+    (8, "Alice", 22, "female"),
+]
+_POSITIONAL_INSERT_PROMPTS = (
+    "insert into students table of values {id},{name},{age},{gender}",
+    "insert into students table of values ({id},'{name}',{age},'{gender}')",
+    "add a row to students with values {id}, {name}, {age}, {gender}",
+    "insert a student into students using values ({id}, {name}, {age}, {gender})",
+)
+POSITIONAL_INSERT_TRAINING_EXAMPLES = [
+    {
+        "category": "insert",
+        "schema": POSITIONAL_INSERT_SCHEMA,
+        "question": prompt.format(
+            id=student_id,
+            name=name,
+            age=age,
+            gender=gender,
+        ),
+        "sql": (
+            "INSERT INTO `students` (`student_id`, `name`, `age`, `gender`) "
+            f"VALUES ({student_id}, '{name}', {age}, '{gender}')"
+        ),
+    }
+    for student_id, name, age, gender in _POSITIONAL_INSERT_ROWS
+    for prompt in _POSITIONAL_INSERT_PROMPTS
+]
+
 EMPLOYEE_PROMPT_SCHEMA = {
     "employees": ["employee_id", "name", "age", "department", "salary", "city"],
 }
@@ -1159,6 +1193,203 @@ def _build_examples_for_domain(domain, rng):
     return samples
 
 
+DATABASE_QA_TOPICS = [
+    (
+        "A primary key uniquely identifies each row in a table and cannot contain duplicate or NULL values.",
+        [
+            "What is a primary key?",
+            "Define a primary key in a database.",
+            "Why does a table use a primary key?",
+            "What does primary key mean?",
+        ],
+        "How does a primary key identify records?",
+    ),
+    (
+        "A foreign key references a key in another table to connect related rows and help enforce referential integrity.",
+        [
+            "What is a foreign key?",
+            "Explain foreign keys in a relational database.",
+            "Why would I use a foreign key?",
+            "What does a foreign key do?",
+            "How can one table reference related rows in another table?",
+        ],
+        "What constraint links a row to a key in another table?",
+    ),
+    (
+        "A database index can speed up lookups and sorting, but it uses storage and can make writes slower.",
+        [
+            "What is a database index?",
+            "How does an index help a query?",
+            "Why add an index to a table?",
+            "Explain indexing in SQL.",
+        ],
+        "What is the trade-off when adding an index?",
+    ),
+    (
+        "Normalization organizes data into related tables to reduce duplication and prevent update anomalies.",
+        [
+            "What is database normalization?",
+            "Why normalize relational tables?",
+            "Explain normalization in a database.",
+            "What problem does normalization solve?",
+        ],
+        "How does normalization help avoid duplicated data?",
+    ),
+    (
+        "A join combines rows from tables using a related column or another join condition.",
+        [
+            "What is a SQL join?",
+            "Why do database queries use joins?",
+            "Explain joining two tables.",
+            "How does a join combine data?",
+        ],
+        "What does JOIN mean in SQL?",
+    ),
+    (
+        "An INNER JOIN keeps rows that match on both sides; a LEFT JOIN also keeps every left-side row and fills unmatched right-side columns with NULL.",
+        [
+            "What is the difference between INNER JOIN and LEFT JOIN?",
+            "Compare a left join with an inner join.",
+            "When should I use a LEFT JOIN instead of INNER JOIN?",
+            "How do INNER and LEFT joins treat unmatched rows?",
+            "Which join keeps unmatched rows from the left table?",
+        ],
+        "What join keeps every left-side row even when no match exists?",
+    ),
+    (
+        "WHERE filters individual rows before grouping; HAVING filters groups after GROUP BY.",
+        [
+            "What is the difference between WHERE and HAVING?",
+            "When should I use HAVING instead of WHERE?",
+            "Explain WHERE versus HAVING in SQL.",
+            "Does HAVING run before or after GROUP BY?",
+        ],
+        "How are WHERE and HAVING filters different?",
+    ),
+    (
+        "GROUP BY collects rows with the same values in selected columns so aggregate functions can summarize each group.",
+        [
+            "What does GROUP BY do?",
+            "Explain grouping rows in SQL.",
+            "Why use GROUP BY with COUNT?",
+            "How does SQL summarize data by category?",
+        ],
+        "What happens to rows when a query groups them?",
+    ),
+    (
+        "NULL represents a missing or unknown value; use IS NULL or IS NOT NULL to test it, not equality with NULL.",
+        [
+            "What does NULL mean in SQL?",
+            "How do I find rows with a missing value?",
+            "Why should I use IS NULL instead of equals NULL?",
+            "Is NULL the same as zero or an empty string?",
+            "How should a query check for unknown values?",
+        ],
+        "How do I test whether a database field has a NULL value?",
+    ),
+    (
+        "ACID describes transaction properties: atomicity, consistency, isolation, and durability.",
+        [
+            "What does ACID mean in databases?",
+            "Name the four ACID properties.",
+            "Explain ACID transactions.",
+            "What properties should a reliable transaction have?",
+        ],
+        "Which four properties are summarized by ACID?",
+    ),
+    (
+        "A transaction groups database operations into one unit that can be committed together or rolled back on failure.",
+        [
+            "What is a database transaction?",
+            "Why use a transaction?",
+            "Explain commit and rollback.",
+            "What happens when a transaction is rolled back?",
+        ],
+        "How does a transaction keep a group of changes together?",
+    ),
+    (
+        "SQL injection is an attack that tries to alter a query through untrusted input; use parameterized queries instead of string concatenation.",
+        [
+            "What is SQL injection?",
+            "How can an application prevent SQL injection?",
+            "Why are parameterized queries safer?",
+            "What is the safe way to put user input into SQL?",
+            "How do bound parameters protect database queries?",
+        ],
+        "How can bound parameters stop user input from changing SQL?",
+    ),
+    (
+        "Relational databases organize structured data into tables with defined relationships; NoSQL databases use other models suited to different data and access patterns.",
+        [
+            "What is the difference between SQL and NoSQL databases?",
+            "Compare relational and NoSQL databases.",
+            "How does a relational database differ from NoSQL?",
+            "When might a team consider a NoSQL database?",
+        ],
+        "What distinguishes a relational database from a NoSQL one?",
+    ),
+    (
+        "A database schema describes the structure of a database, including tables, columns, data types, and relationships.",
+        [
+            "What is a database schema?",
+            "What information does a schema contain?",
+            "Explain table schemas.",
+            "Why does a database need a schema?",
+        ],
+        "What does the schema tell you about a database?",
+    ),
+    (
+        "An aggregate function computes a summary across rows, for example COUNT, SUM, AVG, MIN, or MAX.",
+        [
+            "What is an aggregate function in SQL?",
+            "Give examples of SQL aggregate functions.",
+            "How does COUNT differ from SUM?",
+            "What do AVG, MIN, and MAX calculate?",
+            "Which SQL functions summarize multiple rows?",
+        ],
+        "Which functions calculate a total or average across SQL rows?",
+    ),
+    (
+        "DDL changes database structures, such as tables; DML reads or changes the data stored in those structures.",
+        [
+            "What is the difference between DDL and DML?",
+            "Is CREATE TABLE DDL or DML?",
+            "How are database structure commands different from data commands?",
+            "What do DDL and DML stand for?",
+        ],
+        "Which category includes commands that alter table structure?",
+    ),
+]
+
+
+def _build_database_qa_examples():
+    training = []
+    validation = []
+    for answer, training_questions, validation_question in DATABASE_QA_TOPICS:
+        for question in training_questions:
+            normalized_question = question[0].lower() + question[1:]
+            for prompt in (
+                question,
+                f"In simple terms, {normalized_question}",
+                f"I'm learning databases. {normalized_question}",
+            ):
+                training.append({
+                    "category": "database_qa",
+                    "task": "database_qa",
+                    "schema": {},
+                    "question": prompt,
+                    "answer": answer,
+                })
+        validation.append({
+            "category": "database_qa",
+            "task": "database_qa",
+            "schema": {},
+            "question": validation_question,
+            "answer": answer,
+        })
+    return training, validation
+
+
 def _example_key(item):
     schema_key = tuple(
         (table.casefold(), tuple(column.casefold() for column in columns))
@@ -1166,7 +1397,7 @@ def _example_key(item):
     )
     return (
         item["question"].casefold(),
-        item["sql"].casefold(),
+        item.get("sql", item.get("answer", "")).casefold(),
         schema_key,
         item.get("dialect", "sqlite").casefold(),
     )
@@ -1183,6 +1414,10 @@ def generate_datasets(seed=42):
     val_samples = []
     for domain in VAL_DOMAINS:
         val_samples.extend(_build_examples_for_domain(domain, rng))
+
+    database_qa_train, database_qa_val = _build_database_qa_examples()
+    train_samples.extend(database_qa_train)
+    val_samples.extend(database_qa_val)
 
     # Deduplicate by (question, sql)
     seen = set()
@@ -1204,6 +1439,7 @@ def generate_datasets(seed=42):
     rng.shuffle(unique_val)
     for item in (
         CUSTOM_TRAINING_EXAMPLES
+        + POSITIONAL_INSERT_TRAINING_EXAMPLES
         + TARGETED_EMPLOYEE_EXAMPLES
         + WORKBENCH_EMPLOYEE_EXAMPLES
     ):

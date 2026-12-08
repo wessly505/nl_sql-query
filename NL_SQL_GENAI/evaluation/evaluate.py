@@ -114,13 +114,19 @@ def evaluate(test_path=None, beam_size=3, verbose=False):
     with open(target_path, "r", encoding="utf-8") as file:
         data = [json.loads(line) for line in file if line.strip()]
 
+    sql_data = [item for item in data if item.get("task") != "database_qa"]
+    database_qa_data = [item for item in data if item.get("task") == "database_qa"]
+
     # Group items by schema signature for execution evaluation
     schema_dbs = {}
-    for item in data:
+    for item in sql_data:
         schema = item["schema"]
         sig = json.dumps(schema, sort_keys=True)
         if sig not in schema_dbs:
-            schema_items = [x for x in data if json.dumps(x["schema"], sort_keys=True) == sig]
+            schema_items = [
+                x for x in sql_data
+                if json.dumps(x["schema"], sort_keys=True) == sig
+            ]
             schema_dbs[sig] = _build_eval_sqlite_db(schema, schema_items)
 
     canonical_correct = 0
@@ -129,12 +135,46 @@ def evaluate(test_path=None, beam_size=3, verbose=False):
     exec_correct = 0
     valid_sql_count = 0
     category_stats = defaultdict(lambda: {"total": 0, "exact": 0, "exec_total": 0, "exec_ok": 0})
+    database_qa_stats = defaultdict(lambda: {"total": 0, "exact": 0})
+    database_qa_correct = 0
     sample_failures = []
 
     sos_id = tokenizer.word_to_id.get("<SOS>", 2)
     eos_id = tokenizer.word_to_id.get("<EOS>", 3)
 
-    for item in data:
+    for item in database_qa_data:
+        category = item.get("category", "database_qa")
+        source_text = f"task database_qa question {item['question']}"
+        source_tensor = torch.tensor([tokenizer.encode(source_text)], device=device)
+        generated = model.generate(
+            source_tensor,
+            sos_id=sos_id,
+            eos_id=eos_id,
+            max_len=120,
+            beam_size=beam_size,
+        )
+        predicted_answer = tokenizer.decode(generated.cpu().tolist())
+        expected_answer = item["answer"]
+        is_exact = tokenizer.tokenize(predicted_answer) == tokenizer.tokenize(expected_answer)
+
+        database_qa_stats[category]["total"] += 1
+        if is_exact:
+            database_qa_correct += 1
+            database_qa_stats[category]["exact"] += 1
+        elif len(sample_failures) < 8:
+            sample_failures.append({
+                "category": category,
+                "question": item["question"],
+                "expected": expected_answer,
+                "predicted": predicted_answer,
+            })
+
+        if verbose:
+            print(f"\n[{category}] Q: {item['question']}")
+            print(f"Expected:  {expected_answer}")
+            print(f"Predicted: {predicted_answer}")
+
+    for item in sql_data:
         category = item.get("category", "general")
         schema = item["schema"]
         question = item["question"]
@@ -213,10 +253,15 @@ def evaluate(test_path=None, beam_size=3, verbose=False):
     for conn in schema_dbs.values():
         conn.close()
 
-    total = max(1, len(data))
+    total = max(1, len(sql_data))
     report = {
         "dataset": str(target_path),
         "total_examples": len(data),
+        "sql_examples_evaluated": len(sql_data),
+        "database_qa_examples_evaluated": len(database_qa_data),
+        "database_qa_exact_match_pct": round(
+            (database_qa_correct / max(1, len(database_qa_data))) * 100, 2
+        ),
         "canonical_exact_match_pct": round((canonical_correct / total) * 100, 2),
         "reconstructed_exact_match_pct": round((reconstructed_correct / total) * 100, 2),
         "valid_sql_rate_pct": round((valid_sql_count / total) * 100, 2),
@@ -233,6 +278,15 @@ def evaluate(test_path=None, beam_size=3, verbose=False):
             }
             for cat, vals in sorted(category_stats.items())
         },
+        "database_qa_categories": {
+            cat: {
+                "total": vals["total"],
+                "exact_match_pct": round(
+                    (vals["exact"] / max(1, vals["total"])) * 100, 2
+                ),
+            }
+            for cat, vals in sorted(database_qa_stats.items())
+        },
         "sample_failures": sample_failures,
     }
 
@@ -245,6 +299,11 @@ def evaluate(test_path=None, beam_size=3, verbose=False):
     print(f"Reconstructed Exact Match: {report['reconstructed_exact_match_pct']:.2f}%")
     print(f"Valid SQL Syntax/Schema:   {report['valid_sql_rate_pct']:.2f}%")
     print(f"SELECT Execution Accuracy: {report['execution_accuracy_pct']:.2f}% ({exec_correct}/{exec_total})")
+    print(
+        "Database QA Exact Match:  "
+        f"{report['database_qa_exact_match_pct']:.2f}% "
+        f"({database_qa_correct}/{len(database_qa_data)})"
+    )
     print("\nCategory Breakdown:")
     for cat, metrics in report["categories"].items():
         exec_str = f" | Exec: {metrics['exec_accuracy_pct']:.1f}%" if metrics["exec_accuracy_pct"] is not None else ""

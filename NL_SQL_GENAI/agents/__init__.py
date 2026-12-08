@@ -1,5 +1,7 @@
 from agents.base import AgentConfig, AgentContext, AgentLogEntry, AgentTimeoutError
 from agents.correction_agent import SQLCorrectionAgent
+from agents.context_agent import ConversationContextManager, ConversationResolution
+from agents.execution_agent import QueryExecutionResult, SQLExecutionAgent
 from agents.explanation_agent import SQLExplanationAgent
 from agents.generation_agent import SQLGenerationAgent
 from agents.intent_agent import (
@@ -22,6 +24,8 @@ __all__ = [
     "AgentLogEntry",
     "AgentOrchestrator",
     "AgentTimeoutError",
+    "ConversationContextManager",
+    "ConversationResolution",
     "DatabaseSchemaAgent",
     "INTENT_AMBIGUOUS",
     "INTENT_FOLLOW_UP",
@@ -31,8 +35,10 @@ __all__ = [
     "INTENT_UNSUPPORTED",
     "IntentDetectionAgent",
     "OrchestratorResponse",
+    "QueryExecutionResult",
     "ResponseAgent",
     "SQLCorrectionAgent",
+    "SQLExecutionAgent",
     "SQLExplanationAgent",
     "SQLGenerationAgent",
     "SQLValidationAgent",

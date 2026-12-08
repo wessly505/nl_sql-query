@@ -15,6 +15,7 @@ from agents import (
     IntentDetectionAgent,
     SQLValidationAgent,
 )
+from agents.context_agent import ConversationContextManager
 from agents.base import sanitize_log_message
 
 
@@ -72,19 +73,38 @@ class OrchestratorRoutingAndSafetyTests(unittest.TestCase):
         mock_adapter.execute_query.assert_not_called()
         mock_adapter.execute_generated_write.assert_not_called()
 
-    def test_neural_mode_explains_rather_than_silently_switching_on_general_question(self):
+    def test_neural_mode_answers_database_questions_without_an_external_llm(self):
         orch = AgentOrchestrator()
-        with patch("agents.generation_agent._call_chat_llm") as mock_llm:
+        with patch(
+            "agents.generation_agent._generate_local_database_answer",
+            return_value="A primary key uniquely identifies each row.",
+        ) as local_answer, patch("agents.generation_agent._call_chat_llm") as mock_llm:
             resp = orch.run(
-                "What is the capital of France?",
+                "What is a primary key?",
                 schema=SCHEMA,
                 mode="neural",
                 llm_config={"provider": "ollama", "model": "qwen2.5-coder:7b"},
             )
-        self.assertEqual(resp.answer_type, "error")
-        self.assertEqual(resp.status, "rejected")
-        self.assertIn("Local Transformer mode", resp.text_response)
+        self.assertEqual(resp.answer_type, "text")
+        self.assertEqual(resp.status, "ok")
+        self.assertEqual(resp.text_response, "A primary key uniquely identifies each row.")
+        self.assertEqual(resp.engine, "Local PyTorch Transformer")
+        self.assertFalse(resp.execution_allowed)
+        local_answer.assert_called_once()
         mock_llm.assert_not_called()
+
+    def test_neural_mode_refuses_unrelated_general_knowledge(self):
+        orch = AgentOrchestrator()
+        resp = orch.run(
+            "What is the capital of France?",
+            schema=SCHEMA,
+            mode="neural",
+            llm_config={"provider": "ollama", "model": "qwen2.5-coder:7b"},
+        )
+
+        self.assertEqual(resp.answer_type, "text")
+        self.assertFalse(resp.execution_allowed)
+        self.assertIn("trained for SQL and database topics", resp.text_response)
 
     def test_ambiguous_and_unsupported_prompts_request_clarification_or_reject(self):
         orch = AgentOrchestrator()
@@ -137,6 +157,178 @@ class OrchestratorRoutingAndSafetyTests(unittest.TestCase):
         self.assertIn("LLM Fallback", resp2.engine)
         mock_llm.assert_called_once()
 
+    def test_explicit_insert_assignments_use_schema_grounded_values(self):
+        orch = AgentOrchestrator()
+        question = (
+            'insert into students table with student_id = 1, name = "Alice", age = 20'
+        )
+        student_schema = {"students": ["student_id", "name", "age"]}
+
+        with patch(
+            "agents.generation_agent._generate_with_local_transformer",
+            return_value=(
+                "INSERT INTO `students` (`student_id`, `name`, `age`) "
+                "VALUES (1, 'Alice', 'Female')"
+            ),
+        ) as transformer:
+            response = orch.run(
+                question,
+                schema=student_schema,
+                mode="auto",
+                model=object(),
+                tokenizer=object(),
+                device="cpu",
+                llm_config={},
+            )
+
+        self.assertEqual(response.answer_type, "sql")
+        self.assertEqual(
+            response.sql,
+            "INSERT INTO `students` (`student_id`, `name`, `age`) VALUES (1, 'Alice', 20)",
+        )
+        self.assertIn("Deterministic Schema Rules", response.engine)
+        transformer.assert_not_called()
+
+    def test_explicit_insert_rejects_columns_missing_from_schema(self):
+        orch = AgentOrchestrator()
+        response = orch.run(
+            'insert into students table with student_id = 1, name = "Alice", '
+            'age = 20, gender = "Female"',
+            schema={"students": ["student_id", "name", "age"]},
+            mode="auto",
+            llm_config={},
+        )
+
+        self.assertEqual(response.answer_type, "error")
+        self.assertFalse(response.validation_passed)
+        self.assertFalse(response.execution_allowed)
+        self.assertIn("Unknown column 'gender'", response.text_response)
+
+    def test_positional_insert_uses_schema_order_and_skips_auto_increment_column(self):
+        adapter = MagicMock()
+        adapter.get_table_metadata.return_value = {
+            "students": [
+                {
+                    "name": "student_id",
+                    "data_type": "int",
+                    "nullable": False,
+                    "default": None,
+                    "extra": "auto_increment",
+                    "key": "PRI",
+                },
+                {
+                    "name": "name",
+                    "data_type": "varchar",
+                    "nullable": False,
+                    "default": None,
+                    "extra": "",
+                    "key": "",
+                },
+                {
+                    "name": "age",
+                    "data_type": "int",
+                    "nullable": False,
+                    "default": None,
+                    "extra": "",
+                    "key": "",
+                },
+                {
+                    "name": "gender",
+                    "data_type": "varchar",
+                    "nullable": False,
+                    "default": None,
+                    "extra": "",
+                    "key": "",
+                },
+            ]
+        }
+        response = AgentOrchestrator().run(
+            "insert new values into students table of (Charlie, 30, male)",
+            schema={
+                "students": ["student_id", "name", "age", "gender"],
+            },
+            adapter=adapter,
+            rich_schema="",
+            foreign_keys=[],
+            mode="auto",
+            llm_config={},
+        )
+
+        self.assertEqual(response.answer_type, "sql")
+        self.assertEqual(
+            response.sql,
+            "INSERT INTO `students` (`name`, `age`, `gender`) "
+            "VALUES ('Charlie', 30, 'male')",
+        )
+        adapter.get_table_metadata.assert_called_once_with()
+
+    def test_positional_insert_rejects_values_that_conflict_with_column_types(self):
+        adapter = MagicMock()
+        adapter.get_table_metadata.return_value = {
+            "students": [
+                {"name": "name", "data_type": "varchar", "nullable": False},
+                {"name": "age", "data_type": "int", "nullable": False},
+                {"name": "gender", "data_type": "varchar", "nullable": False},
+            ]
+        }
+        response = AgentOrchestrator().run(
+            "insert new values into students table of (Charlie, male, 30)",
+            schema={"students": ["name", "age", "gender"]},
+            adapter=adapter,
+            rich_schema="",
+            foreign_keys=[],
+            mode="auto",
+            llm_config={},
+        )
+
+        self.assertEqual(response.answer_type, "error")
+        self.assertIn("do not match the ordered column types", response.text_response)
+
+    def test_insert_accepts_wrapped_assignments_and_plural_table_id_alias(self):
+        response = AgentOrchestrator().run(
+            "insert into students table of "
+            "values(students_id=4,name='David',age=50,gender='male')",
+            schema={
+                "students": ["student_id", "name", "age", "gender"],
+            },
+            mode="auto",
+            llm_config={},
+        )
+
+        self.assertEqual(response.answer_type, "sql")
+        self.assertEqual(
+            response.sql,
+            "INSERT INTO `students` (`student_id`, `name`, `age`, `gender`) "
+            "VALUES (4, 'David', 50, 'male')",
+        )
+
+    def test_spelled_out_numeric_filter_bypasses_transformer_guess(self):
+        orch = AgentOrchestrator()
+        with patch(
+            "agents.generation_agent._generate_with_local_transformer",
+            return_value=(
+                "SELECT * FROM `employees` WHERE `salary` > "
+                "(SELECT AVG(`salary`) FROM `employees`)"
+            ),
+        ) as transformer:
+            response = orch.run(
+                "return the employees whose salary greater than one thousand",
+                schema=SCHEMA,
+                mode="auto",
+                model=object(),
+                tokenizer=object(),
+                device="cpu",
+                llm_config={},
+            )
+
+        self.assertEqual(response.answer_type, "sql")
+        self.assertEqual(
+            response.sql,
+            "SELECT * FROM `employees` WHERE `salary` > 1000",
+        )
+        self.assertIn("Deterministic Schema Rules", response.engine)
+        transformer.assert_not_called()
+
     def test_follow_up_preserves_prior_table_and_filter_context(self):
         history = [
             {"question": "Show employees from Chennai", "sql": "SELECT * FROM `employees` WHERE `city` = 'Chennai'"}
@@ -151,9 +343,42 @@ class OrchestratorRoutingAndSafetyTests(unittest.TestCase):
         )
         self.assertEqual(resp.intent, INTENT_FOLLOW_UP)
         self.assertEqual(resp.answer_type, "sql")
+        self.assertFalse(resp.execution_allowed)
         self.assertIn("FROM `employees`", resp.sql)
         self.assertIn("`city` = 'Chennai'", resp.sql)
         self.assertIn("ORDER BY `salary` DESC", resp.sql)
+        self.assertIn(
+            "ConversationContextManager",
+            [entry.agent for entry in resp.agent_trace],
+        )
+
+    def test_context_manager_only_attaches_result_metadata_for_its_sql(self):
+        history = [
+            {
+                "question": "Show employees from Chennai",
+                "sql": "SELECT * FROM `employees` WHERE `city` = 'Chennai'",
+            }
+        ]
+        schema_ctx = DatabaseSchemaAgent().run(
+            "sort those by salary",
+            schema=SCHEMA,
+            history=history,
+        )
+        context = ConversationContextManager().run(
+            "sort those by salary",
+            schema_ctx,
+            history=history,
+            last_result_meta={
+                "sql": "SELECT * FROM `customers`",
+                "row_count": 3,
+                "columns": ["name"],
+            },
+            is_follow_up=True,
+        )
+
+        self.assertIn("employees", context.question)
+        self.assertEqual(context.prior_where, "`city` = 'Chennai'")
+        self.assertIsNone(context.last_result_meta)
 
     def test_sql_explanation_intent_explains_query_and_results(self):
         history = [
@@ -231,6 +456,25 @@ class OrchestratorRoutingAndSafetyTests(unittest.TestCase):
         )
         self.assertEqual(resp.answer_type, "error")
         self.assertIn("timed out", resp.text_response.lower())
+
+    def test_validation_exception_is_reported_in_the_agent_trace(self):
+        validator = MagicMock()
+        validator.name = "SQLValidationAgent"
+        validator.run.side_effect = RuntimeError("validator unavailable")
+        response = AgentOrchestrator(validation_agent=validator).run(
+            "Show all employees",
+            schema=SCHEMA,
+            mode="rules",
+            llm_config={},
+        )
+
+        self.assertEqual(response.answer_type, "error")
+        self.assertIn("validator unavailable", response.text_response)
+        validation_log = next(
+            entry for entry in response.agent_trace
+            if entry.agent == "SQLValidationAgent"
+        )
+        self.assertEqual(validation_log.status, "error")
 
     def test_orchestrator_never_auto_executes_sql_and_sanitizes_logs(self):
         mock_adapter = MagicMock()

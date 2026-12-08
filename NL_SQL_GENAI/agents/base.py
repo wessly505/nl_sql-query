@@ -63,6 +63,8 @@ class AgentContext:
     """Shared context passed through the agent orchestration pipeline."""
 
     question: str
+    effective_question: str | None = None
+    prior_where: str | None = None
     mode: str = "auto"
     dialect: str = "MySQL"
     schema: dict = field(default_factory=dict)

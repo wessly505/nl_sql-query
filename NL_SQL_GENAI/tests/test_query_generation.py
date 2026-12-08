@@ -13,6 +13,7 @@ from database.setup_db import setup_database
 from model.grounding import build_schema_prompt_and_bindings, reconstruct_sql
 from model.query_generator import (
     _delete_sql,
+    _literal,
     _top_products_sql,
     generate_sql,
     generate_sql_detailed,
@@ -475,6 +476,81 @@ class SchemaAwareSelectTests(unittest.TestCase):
                 operation = _parse_generated_write(query, self.schema)
                 self.assertEqual(operation["values"], expected_values)
 
+        students_schema = {"students": ["student_id", "name", "age"]}
+        student_query = generate_sql(
+            'insert into students table with student_id = 1, name = "Alice", age = 20',
+            students_schema,
+            None,
+            None,
+            None,
+            llm_config={},
+        )
+        self.assertEqual(
+            student_query,
+            "INSERT INTO `students` (`student_id`, `name`, `age`) VALUES (1, 'Alice', 20)",
+        )
+        self.assertEqual(
+            _parse_generated_write(student_query, students_schema)["values"],
+            {"student_id": 1, "name": "Alice", "age": 20},
+        )
+
+        parenthesized_schema = {
+            "students": ["student_id", "name", "age", "gender"],
+        }
+        parenthesized_query = generate_sql(
+            'insert new values into the students table of '
+            '(student_id=3,name="Charlie",age=30,gender="male")',
+            parenthesized_schema,
+            None,
+            None,
+            None,
+            llm_config={},
+        )
+        self.assertEqual(
+            parenthesized_query,
+            "INSERT INTO `students` (`student_id`, `name`, `age`, `gender`) "
+            "VALUES (3, 'Charlie', 30, 'male')",
+        )
+        self.assertEqual(
+            _parse_generated_write(parenthesized_query, parenthesized_schema)["values"],
+            {"student_id": 3, "name": "Charlie", "age": 30, "gender": "male"},
+        )
+
+    def test_insert_rejects_columns_not_in_the_active_schema(self):
+        question = (
+            'insert into students table with student_id = 1, name = "Alice", '
+            'age = 20, gender = "Female"'
+        )
+        with self.assertRaisesRegex(ValueError, "Unknown column 'gender'"):
+            generate_sql(
+                question,
+                {"students": ["student_id", "name", "age"]},
+                None,
+                None,
+                None,
+                llm_config={},
+            )
+
+    def test_spelled_out_number_comparison_generates_numeric_filter(self):
+        schema = {
+            "employees": ["employee_id", "name", "salary"],
+        }
+        sql = generate_sql(
+            "return the employees whose salary greater than one thousand",
+            schema,
+            None,
+            None,
+            None,
+            llm_config={},
+        )
+
+        self.assertEqual(
+            sql,
+            "SELECT * FROM `employees` WHERE `salary` > 1000",
+        )
+        self.assertEqual(_literal("two thousand and twenty-five"), "2025")
+        self.assertEqual(_literal("'one thousand'"), "'one thousand'")
+
 
 class SchemaOperationTests(unittest.TestCase):
     schema = {"employees": ["employee_id", "name", "city"]}
@@ -587,6 +663,7 @@ class GenAIGroundingAndRepairTests(unittest.TestCase):
             result["engine"],
             "Deterministic Schema Rules (local Transformer correction)",
         )
+        _generate.assert_called()
 
     @patch("model.query_generator._generate_with_local_transformer")
     def test_local_transformer_rejects_table_missing_from_active_schema(self, generate):

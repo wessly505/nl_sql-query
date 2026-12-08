@@ -279,10 +279,10 @@ def summarize_results_with_llm(question, sql, columns, rows, llm_config, max_row
         f"Sample Rows: {preview_rows}\n\n"
         "Return JSON: {\"summary\": \"...\"}"
     )
-    try:
-        raw = _call_chat_llm(system_prompt, user_prompt, llm_config)
-        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.IGNORECASE)
-        parsed = json.loads(cleaned)
-        return str(parsed.get("summary", "")).strip()
-    except Exception:
-        return ""
+    raw = _call_chat_llm(system_prompt, user_prompt, llm_config)
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.IGNORECASE)
+    parsed = json.loads(cleaned)
+    summary = parsed.get("summary")
+    if not isinstance(summary, str) or not summary.strip():
+        raise ValueError("The LLM returned no result summary.")
+    return summary.strip()

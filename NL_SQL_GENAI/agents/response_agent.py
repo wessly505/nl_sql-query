@@ -1,5 +1,7 @@
 from dataclasses import dataclass, field
 
+from agents.execution_agent import QueryExecutionResult
+
 
 @dataclass
 class OrchestratorResponse:
@@ -19,6 +21,7 @@ class OrchestratorResponse:
     attempts: int = 0
     relevant_tables: list = field(default_factory=list)
     agent_trace: list = field(default_factory=list)
+    execution_result: QueryExecutionResult | int | None = None
 
 
 class ResponseAgent:
@@ -49,7 +52,7 @@ class ResponseAgent:
             explanation=explanation,
             validation_passed=validation_passed,
             requires_confirmation=requires_confirmation,
-            execution_allowed=bool(validation_passed and statement_type == "read"),
+            execution_allowed=False,
             attempts=attempts,
             relevant_tables=relevant_tables,
             agent_trace=list(logs),

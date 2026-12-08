@@ -4,12 +4,15 @@ from pathlib import Path
 
 import torch
 import torch.nn as nn
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 
 from model.grounding import build_schema_prompt_and_bindings
 from model.transformer import Transformer
 from tokenizer.custom_tokenizer import CustomTokenizer
-from training.generate_dataset import generate_datasets
+from training.generate_dataset import (
+    POSITIONAL_INSERT_TRAINING_EXAMPLES,
+    generate_datasets,
+)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,9 +37,29 @@ def _load_jsonl(path):
         return [json.loads(line) for line in file if line.strip()]
 
 
+def _include_positional_insert_examples(examples):
+    seen = {
+        (item.get("question", "").casefold(), item.get("sql", "").casefold())
+        for item in examples
+    }
+    for item in POSITIONAL_INSERT_TRAINING_EXAMPLES:
+        key = (item["question"].casefold(), item["sql"].casefold())
+        if key not in seen:
+            examples.append(item)
+            seen.add(key)
+    return examples
+
+
 def _prepare_canonical_pairs(items):
     pairs = []
     for item in items:
+        if item.get("task") == "database_qa":
+            pairs.append((
+                f"task database_qa question {item['question']}",
+                item["answer"],
+            ))
+            continue
+
         schema = item.get("schema") or DEFAULT_SCHEMA
         dialect = item.get("dialect", "sqlite")
         source_text, target_text, _ = build_schema_prompt_and_bindings(
@@ -109,6 +132,7 @@ def train(epochs=50, batch_size=32, lr=1.5e-3, regenerate_data=False):
     raw_val = _load_jsonl(VAL_PATH) if VAL_PATH.exists() else []
     if not raw_train:
         raise ValueError("Training dataset is empty.")
+    raw_train = _include_positional_insert_examples(raw_train)
 
     train_pairs = _prepare_canonical_pairs(raw_train)
     val_pairs = _prepare_canonical_pairs(raw_val) if raw_val else train_pairs[:20]
@@ -134,7 +158,30 @@ def train(epochs=50, batch_size=32, lr=1.5e-3, regenerate_data=False):
     train_dataset = SQLDataset(train_pairs, tokenizer, max_len=config["max_len"])
     val_dataset = SQLDataset(val_pairs, tokenizer, max_len=config["max_len"])
 
-    train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True, collate_fn=collate_batch)
+    if any(source.startswith("task database_qa ") for source, _ in train_pairs):
+        sample_weights = [
+            2.0 if source.startswith("task database_qa ") else 1.0
+            for source, _ in train_pairs
+        ]
+        train_sampler = WeightedRandomSampler(
+            sample_weights,
+            num_samples=len(train_dataset),
+            replacement=True,
+            generator=torch.Generator().manual_seed(42),
+        )
+        train_loader = DataLoader(
+            train_dataset,
+            batch_size=batch_size,
+            sampler=train_sampler,
+            collate_fn=collate_batch,
+        )
+    else:
+        train_loader = DataLoader(
+            train_dataset,
+            batch_size=batch_size,
+            shuffle=True,
+            collate_fn=collate_batch,
+        )
     val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False, collate_fn=collate_batch)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")

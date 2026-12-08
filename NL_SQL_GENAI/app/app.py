@@ -16,7 +16,7 @@ sys.path.insert(0, str(ROOT))
 from agents import AgentConfig, AgentOrchestrator
 from database.adapter import DatabaseAdapter
 from database.sql_safety import is_read_only_select, parse_generated_write
-from model.llm_engine import DEFAULT_MODELS, list_ollama_models, summarize_results_with_llm
+from model.llm_engine import DEFAULT_MODELS, list_ollama_models
 from model.query_generator import generate_sql_detailed
 from model.transformer import Transformer
 from tokenizer.custom_tokenizer import CustomTokenizer
@@ -63,6 +63,7 @@ def _starts_with_sql_keyword(statement):
 def _clear_pending_edited_write():
     st.session_state.pop("pending_edited_write_sql", None)
     st.session_state.pop("pending_edited_write_id", None)
+    st.session_state.pop("last_query_execution", None)
 
 
 @st.cache_resource
@@ -185,7 +186,7 @@ def _select_database_adapter():
             database = st.text_input("Database / Schema", value=os.environ.get("MYSQL_DATABASE", ""), key="mysql_ui_db", placeholder="e.g. nl_sql_genai")
             user = st.text_input("User", value=os.environ.get("MYSQL_USER", "root"), key="mysql_ui_user")
             password = st.text_input("Password", value=os.environ.get("MYSQL_PASSWORD", ""), type="password", key="mysql_ui_pass")
-            if st.button("Apply MySQL Settings", key="apply_mysql_settings", use_container_width=True):
+            if st.button("Apply MySQL Settings", key="apply_mysql_settings", width="stretch"):
                 if not database.strip() or not user.strip():
                     st.error("Enter both Database / Schema and User.")
                 else:
@@ -230,13 +231,19 @@ def _render_schema_explorer(adapter):
         return {}
 
 
-def _render_query_results(adapter, sql_query, question, llm_config):
-    columns, results = adapter.execute_query(sql_query)
+def _render_query_results(sql_query, execution_result, summary=None):
+    columns = execution_result.columns
+    results = execution_result.rows
     st.subheader("Query Results")
 
     if not columns:
         st.info("Query executed with no columns returned.")
         return
+
+    if execution_result.summary_error:
+        st.warning(
+            f"Result interpretation unavailable: {execution_result.summary_error}"
+        )
 
     dataframe = pd.DataFrame(results, columns=columns)
     for column in dataframe.columns:
@@ -249,7 +256,7 @@ def _render_query_results(adapter, sql_query, question, llm_config):
         col_name = dataframe.columns[0]
         st.metric(label=col_name.replace("_", " ").title(), value=str(dataframe.iloc[0, 0]))
     else:
-        st.dataframe(dataframe, use_container_width=True)
+        st.dataframe(dataframe, width="stretch")
 
     categorical_columns = dataframe.select_dtypes(exclude="number").columns
     numeric_columns = dataframe.select_dtypes(include="number").columns
@@ -257,10 +264,14 @@ def _render_query_results(adapter, sql_query, question, llm_config):
         st.subheader("Visualization")
         st.bar_chart(dataframe, x=categorical_columns[0], y=numeric_columns[0])
 
-    if llm_config and results:
-        summary = summarize_results_with_llm(question, sql_query, columns, results, llm_config)
-        if summary:
-            st.info(f"**AI Insight:** {summary}")
+    result_summary = summary or execution_result.summary
+    if result_summary:
+        st.info(f"**Result interpretation:** {result_summary}")
+
+    if execution_result.truncated:
+        st.warning(
+            f"Showing the first {execution_result.row_limit} rows. Additional rows were omitted."
+        )
 
     col_dl, col_count = st.columns([1, 3])
     with col_dl:
@@ -275,6 +286,9 @@ def _render_query_results(adapter, sql_query, question, llm_config):
     st.session_state["last_result_meta"] = {
         "row_count": len(results),
         "columns": list(columns),
+        "sql": sql_query,
+        "truncated": execution_result.truncated,
+        "row_limit": execution_result.row_limit,
     }
 
 
@@ -291,10 +305,18 @@ def _render_agent_trace(agent_trace):
             }
             for entry in agent_trace
         ]
-        st.dataframe(pd.DataFrame(rows), use_container_width=True)
+        st.dataframe(pd.DataFrame(rows), width="stretch")
 
 
-def _render_write_preview_and_apply(adapter, write_sql, key_prefix, state_sql_key=None, state_id_key=None):
+def _render_write_preview_and_apply(
+    adapter,
+    write_sql,
+    key_prefix,
+    write_enabled=False,
+    state_sql_key=None,
+    state_id_key=None,
+    response=None,
+):
     """Preview affected rows/DDL impact for a validated write statement and allow confirmation."""
     try:
         current_schema = adapter.get_schema()
@@ -331,22 +353,54 @@ def _render_write_preview_and_apply(adapter, write_sql, key_prefix, state_sql_ke
     else:
         st.warning("This will insert one new row.")
 
+    if not write_enabled:
+        st.info("Write operations are disabled. Enable them in the sidebar to apply this draft.")
+
     if st.button(
         "Confirm and apply change",
         type="primary",
         key=f"confirm_write_{key_prefix}",
         disabled=(
-            (operation == "UPDATE" and matched_rows == 0)
+            not write_enabled
+            or (operation == "UPDATE" and matched_rows == 0)
             or (operation == "DELETE" and matched_rows != 1)
             or (is_schema_operation and not destructive_confirmed)
         ),
     ):
         try:
-            affected = adapter.execute_generated_write(write_operation)
+            affected = AgentOrchestrator().execute_write(
+                write_sql,
+                adapter,
+                approved=True,
+                write_enabled=write_enabled,
+                destructive_confirmed=destructive_confirmed,
+                response=response,
+                config=AgentConfig(timeout_seconds=45.0),
+            )
             if state_sql_key:
                 st.session_state.pop(state_sql_key, None)
             if state_id_key:
                 st.session_state.pop(state_id_key, None)
+            last_generated = st.session_state.get("last_generated_result", {})
+            matches_ask_response = (
+                key_prefix == "ask_ai_write"
+                and write_sql == last_generated.get("sql")
+            )
+            st.session_state["query_history"].append({
+                "question": (
+                    last_generated.get("question", "Confirmed database change")
+                    if matches_ask_response
+                    else "Confirmed database change"
+                ),
+                "sql": write_sql,
+                "engine": (
+                    last_generated.get("engine", "SQLExecutionAgent")
+                    if matches_ask_response
+                    else st.session_state.get("pending_write_engine", "SQLExecutionAgent")
+                ),
+                "affected_rows": affected,
+            })
+            st.session_state["last_result_meta"] = None
             if is_schema_operation:
                 st.success("Applied the schema operation.")
             else:
@@ -368,6 +422,12 @@ st.caption(
 )
 
 adapter = _select_database_adapter()
+write_enabled = st.sidebar.checkbox(
+    "Enable write operations",
+    value=False,
+    key="write_operations_enabled",
+    help="Disabled by default. Enabling still requires per-operation confirmation.",
+)
 mode, llm_config = _build_llm_config_from_sidebar()
 table_metadata = _render_schema_explorer(adapter)
 
@@ -403,7 +463,7 @@ with tab_ask:
     ]
     btn_cols = st.columns(len(sample_prompts))
     for idx, prompt_text in enumerate(sample_prompts):
-        if btn_cols[idx].button(prompt_text, key=f"sample_{idx}", use_container_width=True):
+        if btn_cols[idx].button(prompt_text, key=f"sample_{idx}", width="stretch"):
             st.session_state["nl_question_input"] = prompt_text
 
     question = st.text_area(
@@ -414,18 +474,21 @@ with tab_ask:
     )
 
     col_run, col_clear = st.columns([2, 1])
-    run_clicked = col_run.button("Generate & Execute SQL", type="primary", use_container_width=True)
-    if col_clear.button("Clear Conversation History", use_container_width=True):
+    run_clicked = col_run.button("Generate SQL", type="primary", width="stretch")
+    if col_clear.button("Clear Conversation History", width="stretch"):
+        _clear_pending_edited_write()
         st.session_state["query_history"] = []
         st.session_state.pop("last_generated_result", None)
         st.session_state.pop("last_orchestrator_response", None)
         st.session_state.pop("last_result_meta", None)
+        st.session_state.pop("last_query_execution", None)
         st.rerun()
 
     if run_clicked:
         if not question.strip():
             st.warning("Please enter a question.")
         else:
+            _clear_pending_edited_write()
             with st.spinner("Running agent pipeline..."):
                 try:
                     schema = adapter.get_schema()
@@ -453,6 +516,7 @@ with tab_ask:
                         "response": orch_response,
                     }
                     if orch_response.answer_type == "sql" and orch_response.validation_passed:
+                        st.session_state["editable_sql_box"] = orch_response.sql
                         st.session_state["last_generated_result"] = {
                             "question": question,
                             "sql": orch_response.sql,
@@ -462,11 +526,6 @@ with tab_ask:
                             "intent": orch_response.intent,
                             "agent_trace": orch_response.agent_trace,
                         }
-                        st.session_state["query_history"].append({
-                            "question": question,
-                            "sql": orch_response.sql,
-                            "engine": orch_response.engine,
-                        })
                     else:
                         st.session_state.pop("last_generated_result", None)
                 except Exception as error:
@@ -494,21 +553,24 @@ with tab_ask:
     if last_res:
         meta_cols = st.columns([2, 2, 1])
         meta_cols[0].caption(f"**Engine:** {last_res['engine']}")
-        meta_cols[1].caption(f"**Intent:** `{last_res.get('intent', 'text_to_sql')}` | **Validated:** Yes")
+        meta_cols[1].caption(
+            f"**Intent:** `{last_res.get('intent', 'text_to_sql')}` | "
+            "**Validated:** Yes | **Execution gate:** Separate approval"
+        )
         meta_cols[2].caption(f"**Attempts:** {last_res['attempts']}")
         if last_res.get("explanation"):
             st.caption(f"**Explanation:** {last_res['explanation']}")
-        _render_agent_trace(last_res.get("agent_trace"))
 
+        if "editable_sql_box" not in st.session_state:
+            st.session_state["editable_sql_box"] = last_res["sql"]
         edited_sql = st.text_area(
             "Generated SQL (editable)",
-            value=last_res["sql"],
             key="editable_sql_box",
             height=95,
             help="Enter SQL directly, or describe a change in plain language to generate a safe draft.",
             on_change=_clear_pending_edited_write,
         )
-        run_edited = st.button("Run Edited SQL")
+        run_edited = st.button("Approve & run displayed SQL")
         active_sql = None
         if run_edited:
             _clear_pending_edited_write()
@@ -547,17 +609,40 @@ with tab_ask:
             if active_sql and not is_read_only_select(active_sql):
                 st.session_state["pending_edited_write_sql"] = active_sql
         else:
-            active_sql = st.session_state.get(
-                "pending_edited_write_sql",
-                last_res["sql"],
-            )
+            active_sql = st.session_state.get("pending_edited_write_sql")
 
         if active_sql:
             if is_read_only_select(active_sql):
-                try:
-                    _render_query_results(adapter, active_sql, last_res["question"], llm_config)
-                except Exception as error:
-                    st.error(f"SQL execution error: {error}")
+                if run_edited:
+                    try:
+                        execution_result = AgentOrchestrator().execute_read(
+                            active_sql,
+                            adapter,
+                            approved=True,
+                            response=last_orch["response"] if last_orch else None,
+                            config=AgentConfig(timeout_seconds=45.0),
+                            question=last_res["question"],
+                            llm_config=llm_config,
+                        )
+                        st.session_state["last_query_execution"] = {
+                            "sql": active_sql,
+                            "editor_value": edited_sql,
+                            "question": last_res["question"],
+                            "engine": last_res["engine"],
+                            "backend": adapter.backend,
+                            "result": execution_result,
+                            "summary": execution_result.summary,
+                        }
+                        st.session_state["query_history"].append({
+                            "question": last_res["question"],
+                            "sql": active_sql,
+                            "engine": last_res["engine"],
+                            "row_count": len(execution_result.rows),
+                            "columns": list(execution_result.columns),
+                            "truncated": execution_result.truncated,
+                        })
+                    except Exception as error:
+                        st.error(f"SQL execution error: {error}")
             else:
                 st.info("This statement modifies data or schema. Review and confirm below:")
                 st.code(active_sql, language="sql")
@@ -565,9 +650,25 @@ with tab_ask:
                     adapter,
                     active_sql,
                     key_prefix="ask_ai_write",
+                    write_enabled=write_enabled,
                     state_sql_key="pending_edited_write_sql",
                     state_id_key="pending_edited_write_id",
+                    response=last_orch["response"] if last_orch else None,
                 )
+
+        last_execution = st.session_state.get("last_query_execution")
+        if (
+            last_execution
+            and last_execution["editor_value"] == edited_sql
+            and last_execution["backend"] == adapter.backend
+        ):
+            _render_query_results(
+                last_execution["sql"],
+                last_execution["result"],
+                last_execution["summary"],
+            )
+
+        _render_agent_trace(last_res.get("agent_trace"))
 
     if st.session_state["query_history"]:
         with st.expander(f"Conversation History ({len(st.session_state['query_history'])} turns)", expanded=False):
@@ -599,7 +700,7 @@ with tab_studio:
             table_rows, row_columns = [], []
 
         if row_columns:
-            st.dataframe(pd.DataFrame(table_rows, columns=row_columns), use_container_width=True)
+            st.dataframe(pd.DataFrame(table_rows, columns=row_columns), width="stretch")
             st.caption("Showing up to 100 rows.")
 
         primary_columns = [c["name"] for c in columns_metadata if c["key"] == "PRI"]
@@ -638,7 +739,10 @@ with tab_studio:
                         )
                         for col in editable_columns
                     }
-                    update_submitted = st.form_submit_button("Save row changes")
+                    update_submitted = st.form_submit_button(
+                        "Save row changes",
+                        disabled=not write_enabled,
+                    )
                 if update_submitted:
                     try:
                         changes = {}
@@ -671,7 +775,10 @@ with tab_studio:
                         help=help_text,
                         key=f"insert_{selected_table}_{col['name']}",
                     )
-                insert_submitted = st.form_submit_button("Insert row")
+                insert_submitted = st.form_submit_button(
+                    "Insert row",
+                    disabled=not write_enabled,
+                )
             if insert_submitted:
                 try:
                     values = {}
@@ -702,7 +809,11 @@ with tab_studio:
                 "I understand this permanently deletes the selected row.",
                 key=f"confirm_delete_{selected_table}",
             )
-            if st.button("Delete selected row", disabled=not confirm_delete, key=f"delete_btn_{selected_table}"):
+            if st.button(
+                "Delete selected row",
+                disabled=not confirm_delete or not write_enabled,
+                key=f"delete_btn_{selected_table}",
+            ):
                 try:
                     key_values = {name: delete_row[row_columns.index(name)] for name in primary_columns}
                     affected = adapter.delete_table_row(selected_table, key_values)
@@ -760,6 +871,7 @@ with tab_studio:
                 adapter,
                 pending_write_sql,
                 key_prefix="studio_write",
+                write_enabled=write_enabled,
                 state_sql_key="pending_write_sql",
                 state_id_key="pending_write_id",
             )
@@ -804,7 +916,7 @@ with tab_lab:
                 for cat, vals in report.get("categories", {}).items()
             ]
             if cat_rows:
-                st.dataframe(pd.DataFrame(cat_rows), use_container_width=True)
+                st.dataframe(pd.DataFrame(cat_rows), width="stretch")
         else:
             st.info("Run `python main.py evaluate` to generate validation accuracy metrics.")
 
@@ -818,9 +930,9 @@ with tab_lab:
         {"Category": "Single-row INSERT / conditional UPDATE / DELETE / simple DDL", "Custom Transformer": "Supported", "LLM / Ollama": "Supported"},
         {"Category": "Follow-up refinements (with active table/filter context)", "Custom Transformer": "Supported via Schema/Context", "LLM / Ollama": "Supported"},
         {"Category": "Multi-CTE / window functions / complex multi-hop joins", "Custom Transformer": "Requires LLM / Ollama", "LLM / Ollama": "Supported"},
-        {"Category": "General non-SQL questions & rich result narrative", "Custom Transformer": "Routed away (No SQL)", "LLM / Ollama": "Supported"},
+        {"Category": "Trained database concepts & SQL/result explanations", "Custom Transformer": "Supported (No SQL executed)", "LLM / Ollama": "Supported"},
     ]
-    st.dataframe(pd.DataFrame(cap_rows), use_container_width=True)
+    st.dataframe(pd.DataFrame(cap_rows), width="stretch")
 
     st.divider()
     st.subheader("Compare Engines Side-by-Side")

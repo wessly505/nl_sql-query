@@ -37,6 +37,29 @@ def execute_query(query, db_path=None):
         connection.close()
 
 
+def execute_query_limited(query, max_rows=500, db_path=None):
+    if not is_read_only_select(query):
+        raise ValueError("Only one read-only SELECT query can be executed.")
+    if not isinstance(max_rows, int) or isinstance(max_rows, bool) or not 1 <= max_rows <= 500:
+        raise ValueError("The result row limit must be an integer between 1 and 500.")
+
+    target = Path(db_path) if db_path else DB_PATH
+    connection = sqlite3.connect(f"{target.as_uri()}?mode=ro", uri=True)
+    try:
+        connection.execute("PRAGMA query_only = ON")
+        cursor = connection.cursor()
+        cursor.execute(query)
+        rows = cursor.fetchmany(max_rows + 1)
+        columns = [
+            description[0]
+            for description in cursor.description
+        ] if cursor.description else []
+        truncated = len(rows) > max_rows
+        return columns, rows[:max_rows], truncated
+    finally:
+        connection.close()
+
+
 def validate_select_sql(query, db_path=None):
     """Validate a read-only SELECT query against SQLite via EXPLAIN QUERY PLAN."""
     if not is_read_only_select(query):

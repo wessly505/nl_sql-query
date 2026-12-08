@@ -38,8 +38,10 @@ the system's default browser is used.
 The bundled training set includes `give the employees whose salary exceeds 750`
 with the target SQL `SELECT * FROM \`employees\` WHERE \`salary\` > 750`.
 The generator also creates varied phrasings for selection, filters, aggregates,
-grouping, sorting, joins, data changes, and schema changes. It produces 1,980
-training examples by default. Rerun the training command above to apply them.
+grouping, sorting, joins, data changes, and schema changes. It also creates
+separate paraphrased database-concept question/answer examples and held-out
+validation prompts. Rerun the training command above to regenerate the splits
+and train the model.
 
 ## Choose a SQL Generation Engine
 
@@ -47,8 +49,8 @@ In the app sidebar, choose **SQL Generation Mode**:
 
 - **Auto (Transformer -> Ollama/LLM -> Rules)** runs the **Intent Detection Agent** first:
   - For database questions and follow-ups, it uses the **Local PyTorch Transformer** as the primary engine, falling back to the configured **Ollama / External LLM** (and schema rules) when needed.
-  - For general non-SQL questions or SQL/result explanations, it routes directly without generating or executing SQL.
-- **Local PyTorch Transformer (Offline)** uses only `saved_model.pt` via the agent validation/explanation pipeline; no external LLM or network connection is needed, and non-SQL general questions return a clear mode explanation rather than silently calling Ollama.
+  - General questions and SQL/result explanations are routed without generating or executing SQL.
+- **Local PyTorch Transformer (Offline)** uses only `saved_model.pt`, answers trained SQL/database concept questions, and explains prior SQL/results without an external LLM. Unrelated general-knowledge questions receive a scope message rather than an invented answer.
 - **External LLM (Gemini / OpenAI / Ollama)** deliberately uses only the selected external LLM or Ollama provider (plus validation and controlled correction retries).
 - **Deterministic Schema Rules** uses rule-based generation without either neural model.
 
@@ -58,11 +60,13 @@ The **Ask AI** workflow is coordinated by [AgentOrchestrator](file:///c:/nl_sql%
 
 1. **Intent Detection Agent** ([intent_agent.py](file:///c:/nl_sql%20query/NL_SQL_GENAI/agents/intent_agent.py)): Classifies prompts into `text_to_sql`, `follow_up`, `sql_explanation`, `general_question`, `ambiguous`, or `unsupported`.
 2. **Database Schema Agent** ([schema_agent.py](file:///c:/nl_sql%20query/NL_SQL_GENAI/agents/schema_agent.py)): Dynamically inspects live SQLite/MySQL tables, primary keys, foreign keys, and follow-up table context without inventing identifiers.
-3. **SQL Generation Agent** ([generation_agent.py](file:///c:/nl_sql%20query/NL_SQL_GENAI/agents/generation_agent.py)): Generates SQL according to the active mode, or answers general questions without SQL.
-4. **SQL Validation Agent** ([validation_agent.py](file:///c:/nl_sql%20query/NL_SQL_GENAI/agents/validation_agent.py)): Enforces dialect, schema, and read/write safety checks (never bypassed).
-5. **SQL Correction Agent** ([correction_agent.py](file:///c:/nl_sql%20query/NL_SQL_GENAI/agents/correction_agent.py)): Performs bounded, revalidated repairs when SQL fails validation.
-6. **SQL Explanation Agent** ([explanation_agent.py](file:///c:/nl_sql%20query/NL_SQL_GENAI/agents/explanation_agent.py)): Explains generated SQL clauses and returned result metadata.
-7. **Response Agent** ([response_agent.py](file:///c:/nl_sql%20query/NL_SQL_GENAI/agents/response_agent.py)): Combines outputs and sanitized agent traces; SQL execution always remains gated by the app's read-only / confirmation controls.
+3. **Conversation Context Manager** ([context_agent.py](file:///c:/nl_sql%20query/NL_SQL_GENAI/agents/context_agent.py)): Resolves follow-ups using the last executed SQL, its filters, and result metadata.
+4. **SQL Generation Agent** ([generation_agent.py](file:///c:/nl_sql%20query/NL_SQL_GENAI/agents/generation_agent.py)): Generates SQL according to the active mode, or answers general questions without SQL.
+5. **SQL Validation Agent** ([validation_agent.py](file:///c:/nl_sql%20query/NL_SQL_GENAI/agents/validation_agent.py)): Enforces dialect, schema, and read/write safety checks (never bypassed).
+6. **SQL Correction Agent** ([correction_agent.py](file:///c:/nl_sql%20query/NL_SQL_GENAI/agents/correction_agent.py)): Performs bounded, revalidated repairs when SQL fails validation.
+7. **SQL Explanation Agent** ([explanation_agent.py](file:///c:/nl_sql%20query/NL_SQL_GENAI/agents/explanation_agent.py)): Explains generated SQL clauses and returned result metadata.
+8. **SQL Execution Agent** ([execution_agent.py](file:///c:/nl_sql%20query/NL_SQL_GENAI/agents/execution_agent.py)): Revalidates the exact SQL shown to the user, requires explicit approval, and returns at most 500 rows with a truncation flag.
+9. **Response Agent** ([response_agent.py](file:///c:/nl_sql%20query/NL_SQL_GENAI/agents/response_agent.py)): Returns SQL, explanation, status, execution results, and sanitized traces; execution permission is recorded only after the user-approved execution succeeds.
 
 ### Supported Prompt Categories (Transformer vs LLM / Ollama)
 
@@ -75,11 +79,13 @@ The **Ask AI** workflow is coordinated by [AgentOrchestrator](file:///c:/nl_sql%
 | `INSERT`, conditional `UPDATE`, conditional `DELETE`, simple DDL | Supported | Supported |
 | Conversational follow-ups (table/filter carryover) | Supported via Schema/Context | Supported |
 | Complex multi-CTE, window functions, 3+ table joins | Requires LLM / Ollama | Supported |
-| General non-SQL questions & narrative result explanations | Routed away (no SQL executed) | Supported |
+| Trained database concepts & SQL/result explanations | Supported (no SQL executed) | Supported |
 
-Independent Transformer evaluation (`python main.py evaluate`) tests **only** the local PyTorch Transformer on unseen validation schemas ([val.jsonl](file:///c:/nl_sql%20query/NL_SQL_GENAI/data/raw/val.jsonl)) with no LLM, Ollama, or rules fallback.
+For positional inserts, provide comma-separated values in the table's column order, for example `insert values into students (Charlie, 30, male)`. The app uses live column types to check the values and may omit auto-generated or defaulted columns when the mapping is unambiguous. If the values cannot be mapped safely, name the columns explicitly.
 
-The app validates generated SQL against the active database schema. Read-only queries can be run for results; data or schema changes are shown for review and require confirmation before they are applied. Conditional deletes support simple comparisons joined with `AND`; the app only enables applying a delete when exactly one row matches.
+Independent Transformer evaluation (`python main.py evaluate`) tests **only** the local PyTorch Transformer on unseen validation SQL schemas and held-out database-concept prompts ([val.jsonl](file:///c:/nl_sql%20query/NL_SQL_GENAI/data/raw/val.jsonl)), with no LLM, Ollama, or rules fallback. SQL and database-Q&A metrics are reported separately.
+
+The app validates generated SQL against the active database schema and shows it for review before execution. Read-only queries require a separate approval click and return at most 500 rows; the UI reports when additional rows were omitted. Writes are disabled by default and must first be enabled in the sidebar; generated changes then require preview and confirmation, with an additional confirmation for destructive schema changes. Conditional deletes support simple comparisons joined with `AND`; the app only enables applying a delete when exactly one row matches.
 
 ## Optional Ollama Setup (Local)
 
@@ -110,9 +116,9 @@ Ollama is optional. The trained PyTorch model continues to work without it. To a
 
    Alternatively, launch the app without environment variables and enter/select the Ollama host and installed model in the sidebar. The app can discover installed models when the Ollama API is reachable.
 
-4. In the sidebar, select **External LLM (Gemini / OpenAI / Ollama)** and **Ollama (Local)** to require Ollama for generation. Or keep **Auto (LLM -> Rules -> Local Neural)** to allow automatic fallback if Ollama is unavailable. To explicitly use only the trained model, select **Local PyTorch Transformer (Offline)**.
+4. In the sidebar, select **External LLM (Gemini / OpenAI / Ollama)** and **Ollama (Local)** to require Ollama for generation. Or keep **Auto (Transformer -> Ollama/LLM -> Rules)** to allow automatic fallback. To explicitly use only the trained model, select **Local PyTorch Transformer (Offline)**.
 
-5. In **Ask AI (NL -> SQL)**, enter a natural-language request and click **Generate & Execute SQL**. The result shows which engine generated the SQL. Review generated write statements before confirming any change.
+5. In **Ask AI (NL -> SQL)**, enter a natural-language request and click **Generate SQL**. Review the validated statement, then click **Approve & run displayed SQL**. Write statements require an additional preview and confirmation before changes are applied.
 
 ## Optional External LLM Configuration
 

@@ -6,8 +6,20 @@ from model.query_generator import (
     _explicit_table_from_question,
     _generate_with_local_transformer,
     _generate_with_rules,
+    _insert_sql,
     _references_table,
     _unmatched_explicit_table,
+    has_spelled_number_comparison,
+)
+
+
+_DATABASE_KNOWLEDGE_CUES = re.compile(
+    r"\b(?:sql|database|dbms|rdbms|relational|no[ -]?sql|normalization|"
+    r"primary\s+keys?|foreign\s+keys?|indexes?|indexing|acid|transactions?|"
+    r"joins?|schema|schemas|table|tables|row|rows|query|queries|where|having|"
+    r"group\s+by|aggregate\s+functions?|null|missing\s+values?|ddl|dml|"
+    r"parameterized\s+queries?)\b",
+    re.IGNORECASE,
 )
 
 
@@ -21,37 +33,6 @@ class GenerationResult:
     attempts: int = 1
     used_llm: bool = False
     error: str = ""
-
-
-def _resolve_follow_up_question(question, schema_ctx, history):
-    """Rewrite pronoun/context-dependent follow-up prompts using active table context."""
-    active_table = schema_ctx.active_history_table
-    if not active_table:
-        return question, None
-
-    prev_sql = (history[-1].get("sql") or "").strip() if history else ""
-    lowered = question.lower()
-    # Replace pronoun references to the previous table/rows
-    rewritten = re.sub(
-        r"\b(?:those|them|these|it|that\s+table)\b",
-        active_table,
-        question,
-        flags=re.IGNORECASE,
-    )
-    if not _explicit_table_from_question(rewritten, schema_ctx.full_schema):
-        rewritten = f"{rewritten.strip()} from {active_table}"
-
-    # Extract prior WHERE clause if follow-up refines sorting/limit/projection without a new WHERE
-    prior_where = None
-    m_where = re.search(
-        r"\bWHERE\b\s+(.+?)(?=\s+(?:GROUP\s+BY|HAVING|ORDER\s+BY|LIMIT)\b|$)",
-        prev_sql,
-        re.IGNORECASE,
-    )
-    if m_where and not re.search(r"\b(?:where|instead|reset|all\s+rows|all\s+records)\b", lowered):
-        prior_where = m_where.group(1).strip()
-
-    return rewritten, prior_where
 
 
 def _merge_prior_where_if_needed(sql, prior_where, question):
@@ -88,23 +69,95 @@ def _check_expected_write_verb(question, sql):
         raise ValueError("Expected DELETE statement.")
 
 
+def _generate_local_database_answer(ctx):
+    if not _DATABASE_KNOWLEDGE_CUES.search(ctx.question):
+        return (
+            "The offline model is trained for SQL and database topics. "
+            "Ask a database-related question or switch to Auto / External LLM."
+        )
+    if ctx.model is None or ctx.tokenizer is None or ctx.device is None:
+        raise ValueError(
+            "The local Transformer is not loaded. Run `python main.py train` first."
+        )
+
+    import torch
+
+    source_ids = ctx.tokenizer.encode(
+        f"task database_qa question {ctx.question.strip()}"
+    )
+    source_tensor = torch.tensor([source_ids], device=ctx.device)
+    generated = ctx.model.generate(
+        source_tensor,
+        sos_id=ctx.tokenizer.word_to_id.get("<SOS>", 2),
+        eos_id=ctx.tokenizer.word_to_id.get("<EOS>", 3),
+        max_len=120,
+        beam_size=3,
+    )
+    answer = ctx.tokenizer.decode(generated.cpu().tolist()).strip()
+    if not answer or re.search(r"<unk>", answer, re.IGNORECASE):
+        raise ValueError("The local Transformer could not produce a readable answer.")
+    if re.match(r"\s*(?:SELECT|WITH|INSERT|UPDATE|DELETE|CREATE|ALTER|DROP)\b", answer, re.IGNORECASE):
+        raise ValueError("The local Transformer generated SQL for a database concept question.")
+
+    answer = answer[0].upper() + answer[1:]
+    if answer[-1] not in ".!?":
+        answer += "."
+    return answer
+
+
 class SQLGenerationAgent:
-    """Generates SQL using the configured mode (Auto: Transformer-first + LLM fallback, Neural, LLM/Ollama, Rules)."""
+    """Generates explicit inserts from schema and other SQL via the configured mode."""
 
     name = "SQLGenerationAgent"
 
-    def run_sql_generation(self, ctx, schema_ctx, intent_result):
+    def run_sql_generation(self, ctx, schema_ctx):
         mode = ctx.mode
         resolved_llm = ctx.llm_config if ctx.llm_config is not None else detect_llm_config()
-        effective_question = ctx.question
-        prior_where = None
-
-        if intent_result.intent == "follow_up" and ctx.history:
-            effective_question, prior_where = _resolve_follow_up_question(
-                ctx.question, schema_ctx, ctx.history
-            )
+        effective_question = ctx.effective_question or ctx.question
+        prior_where = ctx.prior_where
 
         schema_for_gen = schema_ctx.relevant_schema or schema_ctx.full_schema
+
+        if has_spelled_number_comparison(effective_question):
+            sql = _generate_with_rules(effective_question, schema_for_gen)
+            if sql is None:
+                raise ValueError(
+                    "Could not safely interpret the written-out number in this filter."
+                )
+            return GenerationResult(
+                sql=sql,
+                engine="Deterministic Schema Rules",
+                explanation="Parsed the written-out numeric filter against the active schema.",
+                attempts=1,
+                used_llm=False,
+            )
+
+        if re.search(r"\binsert\b", effective_question, re.IGNORECASE) or (
+            re.search(r"\badd\b", effective_question, re.IGNORECASE)
+            and re.search(
+                r"\b(?:row|record|values?|data|details)\b",
+                effective_question,
+                re.IGNORECASE,
+            )
+        ):
+            table_metadata = (
+                ctx.adapter.get_table_metadata()
+                if ctx.adapter is not None
+                else None
+            )
+            sql = _insert_sql(
+                effective_question,
+                schema_for_gen,
+                table_metadata=table_metadata,
+            )
+            if sql is not None:
+                return GenerationResult(
+                    sql=sql,
+                    engine="Deterministic Schema Rules",
+                    explanation="Mapped insert values to the active schema in column order.",
+                    attempts=1,
+                    used_llm=False,
+                )
 
         if mode == "llm":
             if not resolved_llm:
@@ -241,7 +294,10 @@ class SQLGenerationAgent:
         )
 
     def run_general_question(self, ctx):
-        """Handle non-database general questions via the configured LLM/Ollama without generating SQL."""
+        """Answer supported database questions without creating executable SQL."""
+        if ctx.mode == "neural":
+            return _generate_local_database_answer(ctx)
+
         resolved_llm = ctx.llm_config if ctx.llm_config is not None else detect_llm_config()
         if not resolved_llm:
             return (

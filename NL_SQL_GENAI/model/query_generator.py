@@ -58,6 +58,7 @@ def _unmatched_explicit_table(question, schema):
 
 def _column_aliases(columns, table=None):
     aliases = {}
+    column_names = {column.lower() for column in columns}
     for column in columns:
         normalized = column.lower()
         column_aliases = {normalized, normalized.replace("_", " ")}
@@ -77,6 +78,9 @@ def _column_aliases(columns, table=None):
                 table_stem = table_stem[:-1]
             if normalized[:-3].replace("_", " ") == table_stem:
                 aliases["id"] = column
+                table_id_alias = table.lower().replace(" ", "_") + "_id"
+                if table_id_alias not in column_names:
+                    aliases[table_id_alias] = column
     return aliases
 
 
@@ -152,19 +156,112 @@ _STOP_VALUE = re.compile(
     r"\s+(?:and|or|order\s+by|sort\s+by|group\s+by|having|limit|top\s+\d+)\b",
     re.IGNORECASE,
 )
+_NUMBER_WORD_VALUES = {
+    "zero": 0,
+    "one": 1,
+    "two": 2,
+    "three": 3,
+    "four": 4,
+    "five": 5,
+    "six": 6,
+    "seven": 7,
+    "eight": 8,
+    "nine": 9,
+    "ten": 10,
+    "eleven": 11,
+    "twelve": 12,
+    "thirteen": 13,
+    "fourteen": 14,
+    "fifteen": 15,
+    "sixteen": 16,
+    "seventeen": 17,
+    "eighteen": 18,
+    "nineteen": 19,
+    "twenty": 20,
+    "thirty": 30,
+    "forty": 40,
+    "fifty": 50,
+    "sixty": 60,
+    "seventy": 70,
+    "eighty": 80,
+    "ninety": 90,
+}
+_NUMBER_WORDS_PATTERN = "|".join(
+    sorted(_NUMBER_WORD_VALUES, key=len, reverse=True)
+)
+_NUMBER_WORD_TOKEN_PATTERN = (
+    rf"(?:{_NUMBER_WORDS_PATTERN}|hundred|thousand|million|billion|trillion|and|a|an)"
+)
+_SPELLED_NUMBER_COMPARISON = re.compile(
+    rf"\b(?:greater\s+than|more\s+than|less\s+than|fewer\s+than|above|over|"
+    rf"below|under|at\s+least|no\s+less\s+than|at\s+most|no\s+more\s+than|"
+    rf"older\s+than|younger\s+than)\s+"
+    rf"(?P<number>{_NUMBER_WORD_TOKEN_PATTERN}(?:[\s-]+{_NUMBER_WORD_TOKEN_PATTERN})*)\b",
+    re.IGNORECASE,
+)
+
+
+def _parse_number_words(value):
+    tokens = re.findall(r"[a-z]+", value.lower())
+    allowed_scales = {
+        "hundred": 100,
+        "thousand": 1_000,
+        "million": 1_000_000,
+        "billion": 1_000_000_000,
+        "trillion": 1_000_000_000_000,
+    }
+    if not tokens or any(
+        token not in _NUMBER_WORD_VALUES
+        and token not in allowed_scales
+        and token not in {"and", "a", "an"}
+        for token in tokens
+    ):
+        return None
+
+    total = 0
+    group = 0
+    for token in tokens:
+        if token in {"and"}:
+            continue
+        if token in {"a", "an"}:
+            group += 1
+        elif token in _NUMBER_WORD_VALUES:
+            group += _NUMBER_WORD_VALUES[token]
+        elif token == "hundred":
+            group = max(group, 1) * 100
+        else:
+            total += max(group, 1) * allowed_scales[token]
+            group = 0
+    return total + group
+
+
+def has_spelled_number_comparison(question):
+    return any(
+        _parse_number_words(match.group("number")) is not None
+        for match in _SPELLED_NUMBER_COMPARISON.finditer(question or "")
+    )
 
 
 def _literal(value):
     value = value.strip().rstrip(" .,;")
     if not value:
         raise ValueError("A filter condition is missing its value.")
-    if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+    was_quoted = (
+        len(value) >= 2
+        and value[0] == value[-1]
+        and value[0] in {"'", '"'}
+    )
+    if was_quoted:
         value = value[1:-1].replace("''", "'").replace('""', '"')
     if re.fullmatch(
         r"[+-]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d*)?|\.\d+)",
         value,
     ):
         return value.replace(",", "")
+    if not was_quoted:
+        number_value = _parse_number_words(value)
+        if number_value is not None:
+            return str(number_value)
     if value.upper() == "NULL":
         return "NULL"
     return "'" + value.replace("'", "''") + "'"
@@ -457,7 +554,7 @@ def _delete_sql(question, schema):
     return f"DELETE FROM {table_sql} WHERE {where_clause}"
 
 
-def _split_assignments(value):
+def _split_assignments(value, split_and=True):
     parts = []
     start = 0
     quote = None
@@ -475,7 +572,7 @@ def _split_assignments(value):
         elif character == ",":
             parts.append(value[start:index].strip())
             start = index + 1
-        if not quote and re.match(
+        if split_and and not quote and re.match(
             r"\s+and\s+[A-Za-z_][A-Za-z0-9_\s]*?(?:=|:\s*|\bis\b\s+|\bto\b\s+)",
             value[index:],
             re.IGNORECASE,
@@ -789,7 +886,7 @@ def _join_select_sql(question, schema):
 def _schema_select_sql(question, schema):
     lowered = question.lower()
     if not re.search(
-        r"\b(?:show|list|find|get|select|display|sort|order|rank|arrange|count|how\s+many|"
+        r"\b(?:show|list|find|get|select|display|return|sort|order|rank|arrange|count|how\s+many|"
         r"average|avg|sum|total|maximum|max|minimum|min|top|highest|"
         r"lowest|most|least|calculate|unique|distinct)\b",
         lowered,
@@ -1209,7 +1306,143 @@ def _schema_ddl_sql(question, schema):
     return None
 
 
-def _insert_sql(question, schema):
+def _is_optional_insert_column(column_metadata):
+    extra = str(column_metadata.get("extra") or "").lower()
+    return "auto_increment" in extra or column_metadata.get("default") is not None
+
+
+def _positional_insert_literal(raw_value, column_metadata):
+    raw_value = raw_value.strip()
+    quoted = (
+        len(raw_value) >= 2
+        and raw_value[0] == raw_value[-1]
+        and raw_value[0] in {"'", '"'}
+    )
+    value = raw_value[1:-1] if quoted else raw_value
+    data_type = str(column_metadata.get("data_type") or "").lower()
+
+    if not quoted and value.upper() == "NULL":
+        return "NULL" if column_metadata.get("nullable") else None
+
+    if data_type in {"bool", "boolean"}:
+        normalized = value.strip().lower()
+        if normalized in {"true", "1"}:
+            return "1"
+        if normalized in {"false", "0"}:
+            return "0"
+        return None
+
+    integer_type = re.match(
+        r"^(?:tinyint|smallint|mediumint|int|integer|bigint|serial|year)\b",
+        data_type,
+    )
+    numeric_type = re.match(r"^(?:decimal|numeric|real|float|double)\b", data_type)
+    if integer_type or numeric_type:
+        literal = _literal(value)
+        integer_literal = re.fullmatch(r"[+-]?\d+", literal)
+        numeric_literal = re.fullmatch(
+            r"[+-]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d*)?|\.\d+)",
+            literal,
+        )
+        if integer_type and integer_literal:
+            return literal
+        if numeric_type and numeric_literal:
+            return literal.replace(",", "")
+        return None
+
+    if any(
+        token in data_type
+        for token in ("char", "text", "enum", "set", "date", "time", "json")
+    ):
+        if quoted:
+            value = value.replace(raw_value[0] * 2, raw_value[0])
+        return "'" + value.replace("'", "''") + "'"
+
+    return _literal(raw_value)
+
+
+def _positional_insert_sql(table, columns, values, table_metadata):
+    if not values:
+        raise ValueError(f"Specify positional values to insert into `{table}`.")
+
+    metadata_rows = (table_metadata or {}).get(table, [])
+    metadata_by_column = {
+        row["name"]: row for row in metadata_rows if row.get("name")
+    }
+    has_complete_metadata = all(
+        column in metadata_by_column for column in columns
+    )
+
+    if not has_complete_metadata:
+        if len(values) != len(columns):
+            raise ValueError(
+                f"Positional inserts into `{table}` need one value per column "
+                "unless database metadata confirms omitted columns have a default "
+                "or are auto-generated."
+            )
+        mapped = [
+            (
+                column,
+                _positional_insert_literal(
+                    value, metadata_by_column.get(column, {})
+                ),
+            )
+            for column, value in zip(columns, values)
+        ]
+    else:
+        matches = []
+
+        def find_mappings(column_index, value_index, mapped_values):
+            if value_index == len(values):
+                if all(
+                    _is_optional_insert_column(metadata_by_column[column])
+                    for column in columns[column_index:]
+                ):
+                    matches.append(mapped_values)
+                return
+            if column_index == len(columns):
+                return
+
+            column = columns[column_index]
+            column_metadata = metadata_by_column[column]
+            literal = _positional_insert_literal(
+                values[value_index], column_metadata
+            )
+            if literal is not None:
+                find_mappings(
+                    column_index + 1,
+                    value_index + 1,
+                    mapped_values + [(column, literal)],
+                )
+            if _is_optional_insert_column(column_metadata):
+                find_mappings(column_index + 1, value_index, mapped_values)
+
+        find_mappings(0, 0, [])
+        if not matches:
+            raise ValueError(
+                f"Positional values do not match the ordered column types for "
+                f"`{table}`, or a required column value is missing."
+            )
+        if len(matches) > 1:
+            raise ValueError(
+                f"Positional values are ambiguous for `{table}`. Name the columns "
+                "or provide values for the defaulted/auto-generated columns too."
+            )
+        mapped = matches[0]
+
+    if any(literal is None for _, literal in mapped):
+        raise ValueError(
+            f"One or more positional values do not match the column types for `{table}`."
+        )
+    column_sql = ", ".join(quote_identifier(column) for column, _ in mapped)
+    values_sql = ", ".join(literal for _, literal in mapped)
+    return (
+        f"INSERT INTO {quote_identifier(table)} ({column_sql}) "
+        f"VALUES ({values_sql})"
+    )
+
+
+def _insert_sql(question, schema, table_metadata=None):
     stripped = question.strip().rstrip(";")
     if re.fullmatch(
         rf"INSERT\s+INTO\s+{_IDENTIFIER_PATTERN}\s*\(.*\)\s*VALUES\s*\(.*\)",
@@ -1242,24 +1475,42 @@ def _insert_sql(question, schema):
 
     data_text = question[table_match.end():].strip()
     data_text = re.sub(
-        r"^(?:of|with|using|values?|containing|having|for|where|as|details)\b\s*",
+        r"^(?:(?:table|of|with|using|values?|containing|having|for|where|as|details)\b\s*)+",
         "",
         data_text,
         flags=re.IGNORECASE,
     ).strip(" :")
+    if data_text.startswith("(") and data_text.endswith(")"):
+        data_text = data_text[1:-1].strip()
     if not data_text:
         raise ValueError(
             f"Specify the values to insert into `{table}`. For example: "
             "insert a row with name = Sam, age = 25."
         )
 
-    assignments = _parse_assignments(data_text, table, schema[table])
-    if not assignments:
-        raise ValueError(f"Specify at least one value for `{table}`.")
+    if data_text.startswith("(") and data_text.endswith(")"):
+        data_text = data_text[1:-1].strip()
 
-    column_sql = ", ".join(quote_identifier(column) for column in assignments)
-    values_sql = ", ".join(assignments.values())
-    return f"INSERT INTO {quote_identifier(table)} ({column_sql}) VALUES ({values_sql})"
+    if re.match(
+        r"\s*[A-Za-z_][A-Za-z0-9_\s]*?\s*(?:=|:|\bto\b|\bis\b)\s*",
+        data_text,
+        re.IGNORECASE,
+    ):
+        assignments = _parse_assignments(data_text, table, schema[table])
+        if not assignments:
+            raise ValueError(f"Specify at least one value for `{table}`.")
+
+        column_sql = ", ".join(quote_identifier(column) for column in assignments)
+        values_sql = ", ".join(assignments.values())
+        return f"INSERT INTO {quote_identifier(table)} ({column_sql}) VALUES ({values_sql})"
+
+    values = _split_assignments(data_text, split_and=False)
+    return _positional_insert_sql(
+        table,
+        schema[table],
+        values,
+        table_metadata,
+    )
 
 
 def _generate_with_local_transformer(question, schema, model, tokenizer, device, dialect="sqlite"):

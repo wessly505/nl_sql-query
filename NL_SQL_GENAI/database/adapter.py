@@ -90,6 +90,15 @@ class DatabaseAdapter:
             return sqlite_db.execute_query(query, db_path=self.sqlite_path)
         return mysql_db.execute_query(query)
 
+    def execute_query_limited(self, query, max_rows=500):
+        if self.backend == "sqlite":
+            return sqlite_db.execute_query_limited(
+                query,
+                max_rows=max_rows,
+                db_path=self.sqlite_path,
+            )
+        return mysql_db.execute_query_limited(query, max_rows=max_rows)
+
     def validate_select_sql(self, query):
         if self.backend == "sqlite":
             sqlite_db.validate_select_sql(query, db_path=self.sqlite_path)

@@ -353,6 +353,32 @@ def execute_query(query):
         connection.close()
 
 
+def execute_query_limited(query, max_rows=500):
+    if not is_read_only_select(query):
+        raise ValueError("Only one read-only SELECT query can be executed.")
+    if not isinstance(max_rows, int) or isinstance(max_rows, bool) or not 1 <= max_rows <= 500:
+        raise ValueError("The result row limit must be an integer between 1 and 500.")
+
+    connection = get_connection()
+    try:
+        connection.start_transaction(readonly=True)
+        cursor = connection.cursor()
+        cursor.execute(query)
+        rows = cursor.fetchmany(max_rows + 1)
+        columns = [
+            description[0]
+            for description in cursor.description
+        ] if cursor.description else []
+        truncated = len(rows) > max_rows
+        connection.rollback()
+        return columns, rows[:max_rows], truncated
+    except Error:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
 def setup_demo_products():
     connection = get_connection()
 
