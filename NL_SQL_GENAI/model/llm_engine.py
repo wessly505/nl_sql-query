@@ -8,18 +8,31 @@ import urllib.request
 DEFAULT_MODELS = {
     "gemini": "gemini-2.5-flash",
     "openai": "gpt-4o-mini",
-    "ollama": "qwen2.5-coder:7b",
+    "groq": "llama-3.3-70b-versatile",
+    "ollama": "llama3.1:latest",
 }
+OLLAMA_REQUEST_TIMEOUT_SECONDS = 60
 
 
 def detect_llm_config():
-    """Auto-detect an available LLM provider from environment variables."""
+    """Auto-detect an available LLM provider from environment or local Ollama."""
     gemini_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
     if gemini_key:
         return {
             "provider": "gemini",
             "api_key": gemini_key,
             "model": os.environ.get("GEMINI_MODEL", DEFAULT_MODELS["gemini"]),
+        }
+
+    groq_key = os.environ.get("GROQ_API_KEY")
+    if groq_key:
+        return {
+            "provider": "groq",
+            "api_key": groq_key,
+            "base_url": os.environ.get(
+                "GROQ_BASE_URL", "https://api.groq.com/openai/v1"
+            ),
+            "model": os.environ.get("GROQ_MODEL", DEFAULT_MODELS["groq"]),
         }
 
     openai_key = os.environ.get("OPENAI_API_KEY")
@@ -32,11 +45,19 @@ def detect_llm_config():
         }
 
     ollama_model = os.environ.get("OLLAMA_MODEL")
+    ollama_host = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434")
     if ollama_model:
         return {
             "provider": "ollama",
-            "base_url": os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434"),
+            "base_url": ollama_host,
             "model": ollama_model,
+        }
+
+    if DEFAULT_MODELS["ollama"] in list_ollama_models(ollama_host):
+        return {
+            "provider": "ollama",
+            "base_url": ollama_host,
+            "model": DEFAULT_MODELS["ollama"],
         }
 
     return None
@@ -100,11 +121,12 @@ def _call_chat_llm(system_prompt, user_prompt, llm_config):
         parts = candidates[0].get("content", {}).get("parts", [])
         return "".join(part.get("text", "") for part in parts)
 
-    if provider == "openai":
+    if provider in {"openai", "groq"}:
         api_key = llm_config.get("api_key", "").strip()
         base_url = (llm_config.get("base_url") or "https://api.openai.com/v1").rstrip("/")
         if not api_key and "127.0.0.1" not in base_url and "localhost" not in base_url:
-            raise ValueError("API key is required for OpenAI-compatible provider.")
+            key_name = "GROQ_API_KEY" if provider == "groq" else "OPENAI_API_KEY"
+            raise ValueError(f"{key_name} is required for {provider.title()}.")
         headers = {}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
@@ -133,7 +155,11 @@ def _call_chat_llm(system_prompt, user_prompt, llm_config):
                 {"role": "user", "content": user_prompt},
             ],
         }
-        data = _http_post_json(f"{base_url}/api/chat", payload, timeout=60)
+        data = _http_post_json(
+            f"{base_url}/api/chat",
+            payload,
+            timeout=OLLAMA_REQUEST_TIMEOUT_SECONDS,
+        )
         return data.get("message", {}).get("content", "")
 
     raise ValueError(f"Unsupported LLM provider: {provider}")
@@ -190,6 +216,7 @@ def generate_sql_with_llm(
     history=None,
     validator=None,
     max_repairs=2,
+    memory_context_text=None,
 ):
     """Generate schema-grounded SQL using an LLM with automatic error self-correction."""
     schema_block = rich_schema or _format_basic_schema(schema)
@@ -209,16 +236,22 @@ def generate_sql_with_llm(
 
     history_lines = []
     if history:
-        for turn in history[-4:]:
+        for turn in history[-6:]:
             q_prev = turn.get("question", "").strip()
             s_prev = turn.get("sql", "").strip()
             if q_prev and s_prev:
-                history_lines.append(f"Previous Q: {q_prev}\nPrevious SQL: {s_prev}")
+                entry_line = f"Previous Q: {q_prev}\nPrevious SQL: {s_prev}"
+                if turn.get("result_summary"):
+                    entry_line += f"\nResult Summary: {turn['result_summary']}"
+                history_lines.append(entry_line)
     history_block = "\n\n".join(history_lines)
+
+    memory_block = (memory_context_text or "").strip()
 
     base_user_prompt = (
         f"Target SQL Dialect: {dialect}\n\n"
         f"Database Schema:\n{schema_block}\n\n"
+        + (f"{memory_block}\n\n" if memory_block else "")
         + (f"Recent Conversation:\n{history_block}\n\n" if history_block else "")
         + f"User Request: {question}"
     )

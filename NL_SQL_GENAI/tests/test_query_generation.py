@@ -11,6 +11,7 @@ from database.adapter import DatabaseAdapter
 from database.mysql_db import _parse_generated_write, is_read_only_select
 from database.setup_db import setup_database
 from model.grounding import build_schema_prompt_and_bindings, reconstruct_sql
+from model.llm_engine import detect_llm_config
 from model.query_generator import (
     _delete_sql,
     _literal,
@@ -646,6 +647,18 @@ class DeleteQueryTests(unittest.TestCase):
 
 
 class GenAIGroundingAndRepairTests(unittest.TestCase):
+    @patch("model.llm_engine.list_ollama_models", return_value=["llama3.1:latest"])
+    @patch.dict("os.environ", {}, clear=True)
+    def test_auto_detects_llama31_from_local_ollama(self, _models):
+        self.assertEqual(
+            detect_llm_config(),
+            {
+                "provider": "ollama",
+                "base_url": "http://127.0.0.1:11434",
+                "model": "llama3.1:latest",
+            },
+        )
+
     @patch(
         "model.query_generator._generate_with_local_transformer",
         return_value="SELECT * FROM `jeno`",
@@ -689,6 +702,30 @@ class GenAIGroundingAndRepairTests(unittest.TestCase):
         reconstructed = reconstruct_sql(tgt, bindings, quote_identifiers=True)
         self.assertEqual(reconstructed, sql)
 
+    def test_grounding_keeps_qualified_columns_table_specific(self):
+        schema = {
+            "patients": ["patient_id", "name", "ward"],
+            "admissions": ["admission_id", "patient_id", "charge"],
+        }
+        question = "Show patients name and admissions charge"
+        sql = (
+            "SELECT `patients`.`name`, `admissions`.`charge` FROM `admissions` "
+            "INNER JOIN `patients` ON `admissions`.`patient_id` = `patients`.`patient_id`"
+        )
+
+        source, target, bindings = build_schema_prompt_and_bindings(
+            question,
+            schema,
+            sql=sql,
+        )
+
+        self.assertIn("<col_24>", source)
+        self.assertIn("<col_24>", target)
+        self.assertEqual(
+            reconstruct_sql(target, bindings, quote_identifiers=True),
+            sql,
+        )
+
     def test_grounding_handles_plural_columns_prefixes_and_implicit_limits(self):
         schema = {
             "employees": [
@@ -726,6 +763,27 @@ class GenAIGroundingAndRepairTests(unittest.TestCase):
         )
         self.assertIn("LIMIT 1", aggregate_target)
         self.assertNotIn("<num_", aggregate_target)
+
+    def test_grounding_binds_unquoted_update_value(self):
+        schema = {"employees": ["id", "name", "department", "salary"]}
+        question = "change the department to aids whose id=6"
+        sql = "UPDATE `employees` SET `department` = 'aids' WHERE `id` = 6"
+
+        source, target, bindings = build_schema_prompt_and_bindings(
+            question,
+            schema,
+            dialect="mysql",
+            sql=sql,
+        )
+
+        self.assertIn("<str_0>", source)
+        self.assertIn("<str_0>", target)
+        self.assertIn("<num_0>", source)
+        self.assertIn("<num_0>", target)
+        self.assertEqual(
+            reconstruct_sql(target, bindings, quote_identifiers=True),
+            sql,
+        )
 
     def test_reconstruct_rejects_unresolved_placeholders(self):
         _, _, bindings = build_schema_prompt_and_bindings(

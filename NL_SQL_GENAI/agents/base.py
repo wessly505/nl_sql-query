@@ -12,7 +12,7 @@ class AgentTimeoutError(TimeoutError):
 class AgentConfig:
     """Configuration controlling agent timeouts, correction bounds, and execution safety."""
 
-    timeout_seconds: float = 45.0
+    timeout_seconds: float = 75.0
     max_correction_attempts: int = 2
     allow_auto_execution: bool = False
 
@@ -65,6 +65,11 @@ class AgentContext:
     question: str
     effective_question: str | None = None
     prior_where: str | None = None
+    resolved_follow_up_sql: str | None = None
+    follow_up_base_sql: str = ""
+    follow_up_summary: str = ""
+    asked_clarification_signatures: list = field(default_factory=list)
+    resolved_from_clarification: bool = False
     mode: str = "auto"
     dialect: str = "MySQL"
     schema: dict = field(default_factory=dict)
@@ -72,12 +77,17 @@ class AgentContext:
     foreign_keys: list = field(default_factory=list)
     history: list = field(default_factory=list)
     last_result_meta: dict | None = None
+    memory_context: object = None
+    conversation_id: str | None = None
     llm_config: dict | None = None
     model: object = None
     tokenizer: object = None
     device: object = None
     adapter: object = None
     validator: object = None
+    table_metadata: object = None
+    user_prefs: object = None
+    input_understanding: dict | None = None
     config: AgentConfig = field(default_factory=AgentConfig)
     logs: list = field(default_factory=list)
 

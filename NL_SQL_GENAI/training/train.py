@@ -1,5 +1,6 @@
 import json
 import math
+import random
 from pathlib import Path
 
 import torch
@@ -30,6 +31,13 @@ DEFAULT_SCHEMA = {
     "employees": ["employee_id", "name", "age", "department", "salary", "city"],
     "customers": ["customer_id", "name", "age", "city"],
 }
+
+
+def _set_seed(seed=42):
+    random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
 
 
 def _load_jsonl(path):
@@ -74,7 +82,7 @@ def _prepare_canonical_pairs(items):
 
 class SQLDataset(Dataset):
 
-    def __init__(self, pairs, tokenizer, max_len=256):
+    def __init__(self, pairs, tokenizer, max_len=384):
         self.pairs = pairs
         self.tokenizer = tokenizer
         self.max_len = max_len
@@ -122,11 +130,12 @@ def _evaluate_loss(model, loader, criterion, vocab_size, device):
     return avg_loss, token_acc
 
 
-def train(epochs=50, batch_size=32, lr=1.5e-3, regenerate_data=False):
+def train(epochs=35, batch_size=32, lr=1.2e-3, patience=8, seed=42, regenerate_data=False):
+    _set_seed(seed)
     PROCESSED_PATH.mkdir(parents=True, exist_ok=True)
 
     if regenerate_data or not DATA_PATH.exists() or not VAL_PATH.exists():
-        generate_datasets()
+        generate_datasets(seed=seed)
 
     raw_train = _load_jsonl(DATA_PATH)
     raw_val = _load_jsonl(VAL_PATH) if VAL_PATH.exists() else []
@@ -146,12 +155,12 @@ def train(epochs=50, batch_size=32, lr=1.5e-3, regenerate_data=False):
     tokenizer.save(TOKENIZER_PATH)
 
     config = {
-        "d_model": 128,
-        "num_heads": 4,
-        "num_layers": 3,
-        "hidden_dim": 384,
-        "max_len": 256,
-        "dropout": 0.1,
+        "d_model": 192,
+        "num_heads": 6,
+        "num_layers": 4,
+        "hidden_dim": 512,
+        "max_len": 384,
+        "dropout": 0.12,
         "tie_weights": True,
     }
 
@@ -167,7 +176,7 @@ def train(epochs=50, batch_size=32, lr=1.5e-3, regenerate_data=False):
             sample_weights,
             num_samples=len(train_dataset),
             replacement=True,
-            generator=torch.Generator().manual_seed(42),
+            generator=torch.Generator().manual_seed(seed),
         )
         train_loader = DataLoader(
             train_dataset,
@@ -200,6 +209,7 @@ def train(epochs=50, batch_size=32, lr=1.5e-3, regenerate_data=False):
     criterion = nn.CrossEntropyLoss(ignore_index=0, label_smoothing=0.05)
 
     best_val_loss = float("inf")
+    no_improve_epochs = 0
     history = []
 
     for epoch in range(epochs):
@@ -233,19 +243,26 @@ def train(epochs=50, batch_size=32, lr=1.5e-3, regenerate_data=False):
             "val_token_acc": round(val_tok_acc, 2),
         })
 
-        if val_loss < best_val_loss:
+        if val_loss < best_val_loss - 1e-4:
             best_val_loss = val_loss
+            no_improve_epochs = 0
             torch.save(
                 {
                     "model_state_dict": model.state_dict(),
                     "vocab_size": tokenizer.vocab_size,
                     "config": config,
+                    "seed": seed,
                     "grounded": True,
+                    "rich_schema_grounded": True,
+                    "schema_grounding_version": "table_qualified_columns_v2",
+                    "tokenizer_version": "placeholder_cols_48_v2",
                     "best_val_loss": best_val_loss,
                     "val_token_acc": val_tok_acc,
                 },
                 MODEL_PATH,
             )
+        else:
+            no_improve_epochs += 1
 
         if (epoch + 1) % 5 == 0 or epoch == 0 or epoch == epochs - 1:
             print(
@@ -255,13 +272,22 @@ def train(epochs=50, batch_size=32, lr=1.5e-3, regenerate_data=False):
                 f"Val Token Acc: {val_tok_acc:.2f}%"
             )
 
+        if patience and no_improve_epochs >= patience:
+            print(f"Early stopping triggered at epoch {epoch + 1} (best val loss: {best_val_loss:.4f})")
+            break
+
     with open(METRICS_PATH, "w", encoding="utf-8") as f:
         json.dump(
             {
+                "seed": seed,
+                "config": config,
                 "train_examples": len(train_pairs),
                 "val_examples": len(val_pairs),
                 "vocab_size": tokenizer.vocab_size,
+                "schema_grounding_version": "table_qualified_columns_v2",
+                "tokenizer_version": "placeholder_cols_48_v2",
                 "best_val_loss": round(best_val_loss, 4),
+                "epochs_completed": len(history),
                 "history": history,
             },
             f,

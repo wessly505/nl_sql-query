@@ -11,10 +11,14 @@ from database.sql_safety import (
 )
 
 
-def get_connection():
+def get_connection(read_only=False):
     database = os.environ.get("MYSQL_DATABASE")
-    user = os.environ.get("MYSQL_USER")
-    password = os.environ.get("MYSQL_PASSWORD")
+    if read_only and os.environ.get("MYSQL_RO_USER") and os.environ.get("MYSQL_RO_PASSWORD") is not None:
+        user = os.environ.get("MYSQL_RO_USER")
+        password = os.environ.get("MYSQL_RO_PASSWORD")
+    else:
+        user = os.environ.get("MYSQL_USER")
+        password = os.environ.get("MYSQL_PASSWORD")
 
     if not database:
         raise ValueError(
@@ -315,7 +319,7 @@ def validate_select_sql(query):
     """Validate a read-only SELECT query in MySQL using EXPLAIN."""
     if not is_read_only_select(query):
         raise ValueError("Only one read-only SELECT query can be executed.")
-    connection = get_connection()
+    connection = get_connection(read_only=True)
     try:
         connection.start_transaction(readonly=True)
         cursor = connection.cursor()
@@ -333,7 +337,7 @@ def execute_query(query):
     if not is_read_only_select(query):
         raise ValueError("Only one read-only SELECT query can be executed.")
 
-    connection = get_connection()
+    connection = get_connection(read_only=True)
 
     try:
         connection.start_transaction(readonly=True)
@@ -359,7 +363,7 @@ def execute_query_limited(query, max_rows=500):
     if not isinstance(max_rows, int) or isinstance(max_rows, bool) or not 1 <= max_rows <= 500:
         raise ValueError("The result row limit must be an integer between 1 and 500.")
 
-    connection = get_connection()
+    connection = get_connection(read_only=True)
     try:
         connection.start_transaction(readonly=True)
         cursor = connection.cursor()

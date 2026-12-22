@@ -48,14 +48,47 @@ class Transformer(nn.Module):
         decoder_output = self.decoder(target_emb, encoder_output, target_mask, source_mask)
         return self.fc_out(decoder_output)
 
+    @staticmethod
+    def _apply_decoding_constraints(
+        logits,
+        seq,
+        repetition_penalty=1.1,
+        no_repeat_ngram_size=3,
+        blocked_token_ids=None,
+    ):
+        """Apply repetition penalty, n-gram blocking, and schema placeholder constraints."""
+        adjusted = logits.clone()
+        if blocked_token_ids:
+            for tid in blocked_token_ids:
+                if 0 <= tid < adjusted.size(-1):
+                    adjusted[0, tid] = float("-inf")
+
+        if repetition_penalty and repetition_penalty != 1.0:
+            for tid in set(seq[1:]):
+                if adjusted[0, tid] > 0:
+                    adjusted[0, tid] = adjusted[0, tid] / repetition_penalty
+                else:
+                    adjusted[0, tid] = adjusted[0, tid] * repetition_penalty
+
+        if no_repeat_ngram_size and no_repeat_ngram_size >= 2 and len(seq) >= no_repeat_ngram_size:
+            prefix = tuple(seq[-(no_repeat_ngram_size - 1):])
+            for i in range(len(seq) - no_repeat_ngram_size + 1):
+                if tuple(seq[i : i + no_repeat_ngram_size - 1]) == prefix:
+                    banned = seq[i + no_repeat_ngram_size - 1]
+                    adjusted[0, banned] = float("-inf")
+        return adjusted
+
     @torch.no_grad()
     def generate(
         self,
         source,
         sos_id=2,
         eos_id=3,
-        max_len=120,
+        max_len=160,
         beam_size=3,
+        repetition_penalty=1.08,
+        no_repeat_ngram_size=4,
+        blocked_token_ids=None,
     ):
         self.eval()
         source = source[:, : self.max_len]
@@ -63,10 +96,39 @@ class Transformer(nn.Module):
         encoder_output = self.encoder(self.embedding(source), source_mask)
 
         if beam_size <= 1:
-            return self._greedy_decode(encoder_output, source_mask, sos_id, eos_id, max_len)
-        return self._beam_decode(encoder_output, source_mask, sos_id, eos_id, max_len, beam_size)
+            return self._greedy_decode(
+                encoder_output,
+                source_mask,
+                sos_id,
+                eos_id,
+                max_len,
+                repetition_penalty=repetition_penalty,
+                no_repeat_ngram_size=no_repeat_ngram_size,
+                blocked_token_ids=blocked_token_ids,
+            )
+        return self._beam_decode(
+            encoder_output,
+            source_mask,
+            sos_id,
+            eos_id,
+            max_len,
+            beam_size,
+            repetition_penalty=repetition_penalty,
+            no_repeat_ngram_size=no_repeat_ngram_size,
+            blocked_token_ids=blocked_token_ids,
+        )
 
-    def _greedy_decode(self, encoder_output, source_mask, sos_id, eos_id, max_len):
+    def _greedy_decode(
+        self,
+        encoder_output,
+        source_mask,
+        sos_id,
+        eos_id,
+        max_len,
+        repetition_penalty=1.08,
+        no_repeat_ngram_size=4,
+        blocked_token_ids=None,
+    ):
         generated = torch.tensor([[sos_id]], device=encoder_output.device)
         for _ in range(max_len):
             if generated.size(1) >= self.max_len:
@@ -78,14 +140,31 @@ class Transformer(nn.Module):
                 target_mask,
                 source_mask,
             )
-            logits = self.fc_out(decoder_output[:, -1, :])
+            logits = self._apply_decoding_constraints(
+                self.fc_out(decoder_output[:, -1, :]),
+                generated[0].tolist(),
+                repetition_penalty=repetition_penalty,
+                no_repeat_ngram_size=no_repeat_ngram_size,
+                blocked_token_ids=blocked_token_ids,
+            )
             next_token = logits.argmax(dim=-1).unsqueeze(1)
             generated = torch.cat([generated, next_token], dim=1)
             if next_token.item() == eos_id:
                 break
         return generated.squeeze(0)
 
-    def _beam_decode(self, encoder_output, source_mask, sos_id, eos_id, max_len, beam_size):
+    def _beam_decode(
+        self,
+        encoder_output,
+        source_mask,
+        sos_id,
+        eos_id,
+        max_len,
+        beam_size,
+        repetition_penalty=1.08,
+        no_repeat_ngram_size=4,
+        blocked_token_ids=None,
+    ):
         device = encoder_output.device
         beams = [([sos_id], 0.0, False)]
         length_penalty = 0.6
@@ -108,7 +187,14 @@ class Transformer(nn.Module):
                     target_mask,
                     source_mask,
                 )
-                log_probs = torch.log_softmax(self.fc_out(decoder_output[:, -1, :]), dim=-1)
+                logits = self._apply_decoding_constraints(
+                    self.fc_out(decoder_output[:, -1, :]),
+                    seq,
+                    repetition_penalty=repetition_penalty,
+                    no_repeat_ngram_size=no_repeat_ngram_size,
+                    blocked_token_ids=blocked_token_ids,
+                )
+                log_probs = torch.log_softmax(logits, dim=-1)
                 top_probs, top_ids = torch.topk(log_probs, k=beam_size, dim=-1)
 
                 for prob, token_id in zip(top_probs[0].tolist(), top_ids[0].tolist()):

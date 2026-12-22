@@ -42,7 +42,16 @@ class DatabaseSchemaAgent:
 
     name = "DatabaseSchemaAgent"
 
-    def run(self, question, adapter=None, schema=None, rich_schema=None, foreign_keys=None, history=None):
+    def run(
+        self,
+        question,
+        adapter=None,
+        schema=None,
+        rich_schema=None,
+        foreign_keys=None,
+        history=None,
+        memory_context=None,
+    ):
         if adapter is not None:
             full_schema = schema if schema is not None else adapter.get_schema()
             fks = foreign_keys if foreign_keys is not None else adapter.get_foreign_keys()
@@ -82,6 +91,13 @@ class DatabaseSchemaAgent:
                 for pt in prev_tables:
                     if pt not in matched_tables:
                         matched_tables.append(pt)
+
+        # Incorporate relevant tables referenced in long-term retrieved memory turns
+        if memory_context is not None:
+            for lt_turn in getattr(memory_context, "long_term_turns", []) or []:
+                for lt_tbl in _extract_tables_from_sql(lt_turn.get("sql", ""), full_schema):
+                    if lt_tbl not in matched_tables:
+                        matched_tables.append(lt_tbl)
 
         # Expand 1-hop via foreign keys when tables are matched
         expanded_tables = list(matched_tables)

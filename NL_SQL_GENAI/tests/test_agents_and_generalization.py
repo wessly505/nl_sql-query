@@ -1,9 +1,12 @@
+import json
 import time
 import unittest
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from agents import (
     AgentConfig,
+    AgentContext,
     AgentOrchestrator,
     DatabaseSchemaAgent,
     INTENT_AMBIGUOUS,
@@ -16,7 +19,9 @@ from agents import (
     SQLValidationAgent,
 )
 from agents.context_agent import ConversationContextManager
+from agents.generation_agent import _build_transformer_input
 from agents.base import sanitize_log_message
+from model.llm_engine import OLLAMA_REQUEST_TIMEOUT_SECONDS
 
 
 SCHEMA = {
@@ -48,6 +53,179 @@ class IntentDetectionTests(unittest.TestCase):
 
 
 class OrchestratorRoutingAndSafetyTests(unittest.TestCase):
+    def test_pipeline_trace_contains_required_user_and_validation_facts(self):
+        understanding = {
+            "normalized_question": "Show employees from Chennai",
+            "intent": "text_to_sql",
+            "operation": "SELECT",
+            "tables": ["employees"],
+            "columns": ["city"],
+            "conditions": [{"column": "city", "operator": "=", "value": "Chennai"}],
+            "is_ambiguous": False,
+        }
+        with patch(
+            "agents.input_understanding_agent._call_chat_llm",
+            return_value=json.dumps(understanding),
+        ):
+            response = AgentOrchestrator().run(
+                "shwo employess from chenai",
+                schema=SCHEMA,
+                mode="rules",
+                llm_config={},
+                preprocess_llm_config={
+                    "provider": "ollama",
+                    "base_url": "http://127.0.0.1:11434",
+                    "model": "test-model",
+                },
+            )
+
+        trace = "\n".join(entry.detail for entry in response.agent_trace)
+        self.assertIn("original_input=shwo employess from chenai", trace)
+        self.assertIn("reclassified_after_preprocessing=text_to_sql", trace)
+        self.assertIn("context_retrieval=not_used", trace)
+        self.assertIn("schema_retrieval=ok", trace)
+        self.assertIn("provider=ollama:test-model", trace)
+        self.assertIn("normalized_instruction=Show employees from Chennai", trace)
+        self.assertIn("structured_intent=", trace)
+        self.assertIn("selected_engine=Deterministic Schema Rules", trace)
+        self.assertIn("generated_sql=", trace)
+        self.assertIn("syntax=passed", trace)
+        self.assertIn("safety=passed", trace)
+        self.assertIn("semantic=passed", trace)
+
+    def test_semantic_validation_rejects_unrelated_filter_and_explanation_contradiction(self):
+        validator = SQLValidationAgent()
+        understanding = {
+            "used_llm": True,
+            "operation": "SELECT",
+            "tables": ["employees"],
+            "conditions": [],
+            "value_types": {},
+            "normalized_question": "Show all employees",
+        }
+
+        unrelated_filter = validator.run(
+            "SELECT * FROM `employees` WHERE `city` = 'Chennai'",
+            SCHEMA,
+            question="Show all employees",
+            dialect="SQLite",
+            understanding=understanding,
+            generated_explanation="Shows all employees from Chennai.",
+        )
+        self.assertFalse(unrelated_filter.is_valid)
+        self.assertIn("WHERE conditions", unrelated_filter.error_message)
+
+        contradiction = validator.run(
+            "SELECT * FROM `employees`",
+            SCHEMA,
+            question="Show all employees",
+            dialect="SQLite",
+            understanding=understanding,
+            generated_explanation="Deletes employees.",
+        )
+        self.assertFalse(contradiction.is_valid)
+        self.assertIn("explanation", contradiction.error_message.lower())
+
+    def test_neural_pipeline_passes_structured_understanding_to_transformer(self):
+        understanding = {
+            "normalized_question": "Update employees set department = 'aids' where employee_id = 6",
+            "intent": "text_to_sql",
+            "operation": "UPDATE",
+            "tables": ["employees"],
+            "columns": ["department", "employee_id"],
+            "assignments": {"department": "aids"},
+            "conditions": [{"column": "employee_id", "operator": "=", "value": 6}],
+            "is_ambiguous": False,
+            "confidence": 0.95,
+        }
+        with patch(
+            "agents.input_understanding_agent._call_chat_llm",
+            return_value=json.dumps(understanding),
+        ), patch(
+            "agents.generation_agent._generate_with_local_transformer",
+            return_value="UPDATE `employees` SET `department` = 'aids' WHERE `employee_id` = 6",
+        ) as transformer:
+            response = AgentOrchestrator().run(
+                "change the department to aids where employee_id=6",
+                schema=SCHEMA,
+                model=object(),
+                tokenizer=object(),
+                device="cpu",
+                mode="neural",
+                llm_config={},
+                preprocess_llm_config={
+                    "provider": "ollama",
+                    "base_url": "http://127.0.0.1:11434",
+                    "model": "test-model",
+                },
+            )
+
+        self.assertEqual(response.answer_type, "sql")
+        transformer_input = transformer.call_args.args[0]
+        structured_intent = transformer.call_args.kwargs["structured_intent"]
+        self.assertIn("Original user input:", transformer_input)
+        self.assertIn("AI-normalized instruction:", transformer_input)
+        self.assertEqual(structured_intent["operation"], "UPDATE")
+        self.assertEqual(structured_intent["assignments"], {"department": "aids"})
+        self.assertEqual(structured_intent["conditions"][0]["column"], "employee_id")
+
+    def test_transformer_input_contains_original_normalized_structured_and_follow_up_context(self):
+        ctx = AgentContext(
+            question="Update Viswa's department to aids.",
+            effective_question="Update employees set department = 'aids' where name = 'Viswa'",
+            follow_up_base_sql="SELECT * FROM `employees` WHERE `department` = 'sales'",
+            memory_context=SimpleNamespace(
+                prompt_context_text="Previous request: Show employees working in sales."
+            ),
+            input_understanding={
+                "original_question": "Change Viswa's department to aids.",
+                "normalized_question": "Update Viswa's department to aids.",
+                "operation": "UPDATE",
+                "table": "employees",
+                "assignments": {"department": "aids"},
+                "conditions": [{"column": "name", "operator": "=", "value": "Viswa"}],
+            },
+        )
+
+        transformer_input = _build_transformer_input(
+            ctx,
+            ctx.effective_question,
+        )
+
+        self.assertIn("Original user input: Change Viswa's department to aids.", transformer_input)
+        self.assertIn("AI-normalized instruction:", transformer_input)
+        self.assertIn("Relevant conversation context:", transformer_input)
+        self.assertIn("Previous request: Show employees working in sales.", transformer_input)
+
+    def test_transformer_input_omits_memory_for_independent_request(self):
+        ctx = AgentContext(
+            question="Change Viswa's department to aids.",
+            effective_question="Change Viswa's department to aids.",
+            memory_context=SimpleNamespace(
+                prompt_context_text="Previous request: Show employees working in sales."
+            ),
+            input_understanding={
+                "original_question": "Change Viswa's department to aids.",
+                "intent": "text_to_sql",
+                "operation": "UPDATE",
+                "table": "employees",
+            },
+        )
+
+        transformer_input = _build_transformer_input(
+            ctx,
+            ctx.effective_question,
+        )
+
+        self.assertNotIn("Relevant conversation context:", transformer_input)
+        self.assertNotIn("Show employees working in sales.", transformer_input)
+
+    def test_agent_timeout_exceeds_ollama_request_timeout(self):
+        self.assertGreater(
+            AgentConfig().timeout_seconds,
+            OLLAMA_REQUEST_TIMEOUT_SECONDS,
+        )
+
     def test_general_question_never_generates_or_executes_sql(self):
         mock_adapter = MagicMock()
         mock_adapter.get_schema.return_value = SCHEMA
@@ -351,6 +529,31 @@ class OrchestratorRoutingAndSafetyTests(unittest.TestCase):
             "ConversationContextManager",
             [entry.agent for entry in resp.agent_trace],
         )
+
+    def test_follow_up_id_change_uses_old_id_as_update_condition(self):
+        history = [
+            {"question": "Show all employees", "sql": "SELECT * FROM `employees`"}
+        ]
+        with patch(
+            "agents.generation_agent._generate_with_local_transformer"
+        ) as transformer:
+            response = AgentOrchestrator().run(
+                "change id of 5 into 3",
+                schema=SCHEMA,
+                mode="neural",
+                history=history,
+                llm_config={},
+            )
+
+        self.assertEqual(response.intent, INTENT_FOLLOW_UP)
+        self.assertEqual(response.answer_type, "sql")
+        self.assertEqual(
+            response.sql,
+            "UPDATE `employees` SET `employee_id` = 3 WHERE `employee_id` = 5",
+        )
+        self.assertTrue(response.requires_confirmation)
+        self.assertFalse(response.execution_allowed)
+        transformer.assert_not_called()
 
     def test_context_manager_only_attaches_result_metadata_for_its_sql(self):
         history = [

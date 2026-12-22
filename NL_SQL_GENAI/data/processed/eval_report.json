@@ -1,23 +1,55 @@
 {
   "dataset": "C:\\nl_sql query\\NL_SQL_GENAI\\data\\raw\\val.jsonl",
-  "total_examples": 995,
-  "sql_examples_evaluated": 979,
+  "total_examples": 1119,
+  "sql_examples_evaluated": 1103,
   "database_qa_examples_evaluated": 16,
-  "database_qa_exact_match_pct": 87.5,
-  "canonical_exact_match_pct": 97.04,
-  "reconstructed_exact_match_pct": 93.97,
-  "valid_sql_rate_pct": 100.0,
-  "execution_accuracy_pct": 96.75,
-  "select_examples_evaluated": 892,
+  "database_qa_exact_match_pct": 81.25,
+  "canonical_exact_match_pct": 93.56,
+  "reconstructed_exact_match_pct": 90.84,
+  "valid_sql_rate_pct": 98.37,
+  "execution_accuracy_pct": 93.88,
+  "execution_error_rate_pct": 2.81,
+  "schema_linking_accuracy_pct": 97.28,
+  "clause_accuracy_pct": 99.73,
+  "join_accuracy_pct": 95.65,
+  "aggregation_accuracy_pct": 85.93,
+  "select_examples_evaluated": 997,
+  "complexity": {
+    "complex": {
+      "total": 107,
+      "exact_match_pct": 56.07,
+      "exec_accuracy_pct": 86.79
+    },
+    "intermediate": {
+      "total": 321,
+      "exact_match_pct": 89.1,
+      "exec_accuracy_pct": 89.1
+    },
+    "simple": {
+      "total": 675,
+      "exact_match_pct": 97.19,
+      "exec_accuracy_pct": 97.89
+    }
+  },
   "categories": {
+    "advanced_sql": {
+      "total": 9,
+      "exact_match_pct": 66.67,
+      "exec_accuracy_pct": 66.67
+    },
     "aggregate": {
       "total": 81,
       "exact_match_pct": 100.0,
       "exec_accuracy_pct": 100.0
     },
-    "ddl": {
-      "total": 30,
+    "cte": {
+      "total": 9,
       "exact_match_pct": 100.0,
+      "exec_accuracy_pct": 100.0
+    },
+    "ddl": {
+      "total": 39,
+      "exact_match_pct": 87.18,
       "exec_accuracy_pct": null
     },
     "delete": {
@@ -27,38 +59,43 @@
     },
     "distinct": {
       "total": 18,
-      "exact_match_pct": 100.0,
-      "exec_accuracy_pct": 100.0
+      "exact_match_pct": 66.67,
+      "exec_accuracy_pct": 66.67
     },
     "filter": {
-      "total": 504,
-      "exact_match_pct": 95.63,
-      "exec_accuracy_pct": 96.23
+      "total": 522,
+      "exact_match_pct": 98.85,
+      "exec_accuracy_pct": 98.85
     },
     "filter_compound": {
-      "total": 39,
-      "exact_match_pct": 92.31,
-      "exec_accuracy_pct": 92.31
+      "total": 45,
+      "exact_match_pct": 93.33,
+      "exec_accuracy_pct": 93.33
+    },
+    "functions": {
+      "total": 6,
+      "exact_match_pct": 83.33,
+      "exec_accuracy_pct": 83.33
     },
     "group_by": {
       "total": 54,
-      "exact_match_pct": 100.0,
-      "exec_accuracy_pct": 100.0
+      "exact_match_pct": 64.81,
+      "exec_accuracy_pct": 64.81
     },
     "insert": {
-      "total": 15,
+      "total": 24,
       "exact_match_pct": 100.0,
       "exec_accuracy_pct": null
     },
     "join": {
-      "total": 8,
-      "exact_match_pct": 87.5,
-      "exec_accuracy_pct": 87.5
+      "total": 23,
+      "exact_match_pct": 95.65,
+      "exec_accuracy_pct": 95.45
     },
     "order_limit": {
-      "total": 105,
-      "exact_match_pct": 96.19,
-      "exec_accuracy_pct": 96.19
+      "total": 111,
+      "exact_match_pct": 89.19,
+      "exec_accuracy_pct": 89.19
     },
     "select_all": {
       "total": 30,
@@ -70,21 +107,31 @@
       "exact_match_pct": 100.0,
       "exec_accuracy_pct": 100.0
     },
-    "subquery": {
-      "total": 29,
+    "set_ops": {
+      "total": 12,
       "exact_match_pct": 0.0,
-      "exec_accuracy_pct": 93.1
+      "exec_accuracy_pct": 25.0
+    },
+    "subquery": {
+      "total": 36,
+      "exact_match_pct": 16.67,
+      "exec_accuracy_pct": 100.0
     },
     "update": {
       "total": 27,
-      "exact_match_pct": 100.0,
+      "exact_match_pct": 92.59,
       "exec_accuracy_pct": null
+    },
+    "window": {
+      "total": 18,
+      "exact_match_pct": 94.44,
+      "exec_accuracy_pct": 94.44
     }
   },
   "database_qa_categories": {
     "database_qa": {
       "total": 16,
-      "exact_match_pct": 87.5
+      "exact_match_pct": 81.25
     }
   },
   "sample_failures": [
@@ -92,49 +139,61 @@
       "category": "database_qa",
       "question": "What constraint links a row to a key in another table?",
       "expected": "A foreign key references a key in another table to connect related rows and help enforce referential integrity.",
-      "predicted": "a primary key uniquely identifies each row in a table and cannot contain duplicate or null values."
+      "predicted": "a database schema describes the structure of a database, including tables, columns, data types, and relationships."
+    },
+    {
+      "category": "database_qa",
+      "question": "Which functions calculate a total or average across SQL rows?",
+      "expected": "An aggregate function computes a summary across rows, for example COUNT, SUM, AVG, MIN, or MAX.",
+      "predicted": "a transaction groups database operations into one unit that can be committed together or rolled back on failure."
     },
     {
       "category": "database_qa",
       "question": "What happens to rows when a query groups them?",
       "expected": "GROUP BY collects rows with the same values in selected columns so aggregate functions can summarize each group.",
-      "predicted": "a database schema describes the structure of a database, including tables, columns, data types, and relationships."
+      "predicted": "a transaction groups database operations into one unit that can be committed together or rolled back on failure."
     },
     {
-      "category": "filter",
-      "question": "Find vehicles that are not in Hybrid fuel_type",
-      "expected": "SELECT * FROM `vehicles` WHERE `fuel_type` <> 'Hybrid'",
-      "predicted": "SELECT * FROM `vehicles` WHERE `fuel_type` <> 'A'"
+      "category": "group_by",
+      "question": "Calculate a salary sum for every department in employees",
+      "expected": "SELECT `department`, SUM(`salary`) AS total_value FROM `employees` GROUP BY `department`",
+      "predicted": "SELECT `department`, SUM(`salary`) AS total_value FROM `customers` GROUP BY `department`"
     },
     {
-      "category": "filter",
-      "question": "Which patients belong to ICU ward",
-      "expected": "SELECT * FROM `patients` WHERE `ward` = 'ICU'",
-      "predicted": "SELECT * FROM `patients` WHERE `ward` = 'Cancelled'"
+      "category": "set_ops",
+      "question": "Find patients names in ward 'ICU' excluding those with bill_amount > 15000 using EXCEPT",
+      "expected": "SELECT `name` FROM `patients` WHERE `ward` = 'ICU' EXCEPT SELECT `name` FROM `patients` WHERE `bill_amount` > 15000",
+      "predicted": "SELECT `patient_id` FROM `patients` WHERE `ward` = 'ICU' EXCEPT SELECT `name` FROM `patients` WHERE `bill_amount` > 15000"
+    },
+    {
+      "category": "group_by",
+      "question": "Show total salary per department in employees ordered by total_value desc",
+      "expected": "SELECT `department`, SUM(`salary`) AS total_value FROM `employees` GROUP BY `department` ORDER BY total_value DESC",
+      "predicted": "SELECT `department`, SUM(`salary`) AS total_value FROM `customers` GROUP BY `department` ORDER BY total_value DESC"
+    },
+    {
+      "category": "window",
+      "question": "Use ROW_NUMBER partitioned by ward ordered by bill_amount descending in patients",
+      "expected": "SELECT `name`, `ward`, `bill_amount`, ROW_NUMBER() OVER (PARTITION BY `ward` ORDER BY `bill_amount` DESC) AS row_num FROM `patients`",
+      "predicted": "SELECT `ward`, `ward`, `bill_amount`, ROW_NUMBER() OVER (PARTITION BY `ward` ORDER BY `bill_amount` DESC) AS row_num FROM `patients`"
     },
     {
       "category": "join",
-      "question": "Show patients name and admissions charge",
-      "expected": "SELECT `patients`.`name`, `admissions`.`charge` FROM `admissions` INNER JOIN `patients` ON `admissions`.`patient_id` = `patients`.`patient_id`",
-      "predicted": "SELECT `patients`.`charge`, `admissions`.`patient_id` FROM `admissions` INNER JOIN `patients` ON `admissions`.`name` = `patients`.`age`"
+      "question": "Self join patients to find pairs sharing the same ward",
+      "expected": "SELECT a.`name`, b.`name` FROM `patients` AS a INNER JOIN `patients` AS b ON a.`ward` = b.`ward` AND a.`patient_id` < b.`patient_id`",
+      "predicted": "SELECT a.`ward`, b.`ward` FROM `patients` AS a INNER JOIN `patients` AS b ON a.`ward` = b.`ward` AND a.`name` < b.`name`"
     },
     {
-      "category": "filter",
-      "question": "Find vehicles in Diesel fuel_type",
-      "expected": "SELECT * FROM `vehicles` WHERE `fuel_type` = 'Diesel'",
-      "predicted": "SELECT * FROM `vehicles` WHERE `fuel_type` = 'B'"
+      "category": "functions",
+      "question": "Show name and COALESCE of ward with 'Unknown' in patients",
+      "expected": "SELECT `name`, COALESCE(`ward`, 'Unknown') FROM `patients`",
+      "predicted": "SELECT `name`, COALESCE(`name`, 'Unknown') FROM `patients`"
     },
     {
-      "category": "order_limit",
-      "question": "Sort the patients table from least to most bill_amount",
-      "expected": "SELECT * FROM `patients` ORDER BY `bill_amount` ASC",
-      "predicted": "SELECT * FROM `patients` ORDER BY `bill_amount` DESC"
-    },
-    {
-      "category": "filter",
-      "question": "Which patients belong to Cardiology ward",
-      "expected": "SELECT * FROM `patients` WHERE `ward` = 'Cardiology'",
-      "predicted": "SELECT * FROM `patients` WHERE `ward` = 'Delivered'"
+      "category": "set_ops",
+      "question": "Find employees names in department 'IT' excluding those with salary > 55000 using EXCEPT",
+      "expected": "SELECT `name` FROM `employees` WHERE `department` = 'IT' EXCEPT SELECT `name` FROM `employees` WHERE `salary` > 55000",
+      "predicted": "SELECT `employee_id` FROM `employees` WHERE `department` = 'IT' EXCEPT SELECT `name` FROM `employees` WHERE `salary` > 55000"
     }
   ]
 }

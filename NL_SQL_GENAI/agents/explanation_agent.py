@@ -1,5 +1,8 @@
 import re
 
+from agents.anomaly_agent import AnomalyDetectionAgent
+from agents.insight_agent import DataInsightAgent
+from agents.visualization_agent import DataVisualizationAgent
 from model.llm_engine import (
     _call_chat_llm,
     detect_llm_config,
@@ -12,9 +15,23 @@ class SQLExplanationAgent:
 
     name = "SQLExplanationAgent"
 
-    def interpret_results(self, question, sql, execution_result, llm_config=None):
+    def __init__(self, insight_agent=None, anomaly_agent=None, visualization_agent=None):
+        self.insight_agent = insight_agent or DataInsightAgent()
+        self.anomaly_agent = anomaly_agent or AnomalyDetectionAgent()
+        self.visualization_agent = visualization_agent or DataVisualizationAgent()
+
+    def interpret_results(self, question, sql, execution_result, llm_config=None, anomaly_config=None, user_prefs=None):
         columns = execution_result.columns
         rows = execution_result.rows
+        report = self.insight_agent.analyze(question, sql, execution_result)
+        execution_result.insights = report.to_dict()
+        anomaly_report = self.anomaly_agent.analyze(
+            question, sql, execution_result, config=anomaly_config
+        )
+        execution_result.anomalies = anomaly_report.to_dict()
+        viz_plan = self.visualization_agent.plan(question, sql, execution_result)
+        execution_result.visualization = viz_plan.to_dict()
+
         details = (
             f"Execution returned {len(rows)} row(s)"
             + (f" with columns: {', '.join(columns)}." if columns else ".")
@@ -24,6 +41,8 @@ class SQLExplanationAgent:
                 f" Only the first {execution_result.row_limit} rows were shown; "
                 "additional rows were omitted."
             )
+        if anomaly_report.status == "anomalies_detected":
+            details += f" {anomaly_report.summary}"
 
         if llm_config and rows:
             summary = summarize_results_with_llm(
@@ -34,13 +53,29 @@ class SQLExplanationAgent:
                 llm_config,
             )
             if summary:
+                if report.narrative:
+                    return f"{summary} {report.narrative} {details}"
                 return f"{summary} {details}"
+        style = getattr(user_prefs, "explanation_style", "balanced") if user_prefs else "balanced"
+        level = getattr(user_prefs, "knowledge_level", "intermediate") if user_prefs else "intermediate"
+        if style == "simple" or level == "beginner":
+            simple_lead = f"Found {len(rows)} matching record(s)."
+            if report.narrative:
+                return f"{simple_lead} {report.narrative}"
+            return simple_lead
+        if report.narrative:
+            return f"{report.narrative} {details}"
         return details
 
-    def explain_sql(self, sql, schema=None, is_validated=False):
+    def explain_sql(self, sql, schema=None, is_validated=False, user_prefs=None):
         stmt = (sql or "").strip().rstrip(";")
         if not stmt:
             return "No SQL statement is available to explain."
+
+        style = getattr(user_prefs, "explanation_style", "balanced") if user_prefs else "balanced"
+        level = getattr(user_prefs, "knowledge_level", "intermediate") if user_prefs else "intermediate"
+        use_simple = style == "simple" or (style == "balanced" and level == "beginner")
+        use_technical = style == "technical" or (style == "balanced" and level == "expert")
 
         upper = stmt.upper()
         parts = []
@@ -104,6 +139,38 @@ class SQLExplanationAgent:
             parts.append("SQL statement prepared")
 
         summary = "; ".join(parts) + "."
+        if use_simple and (upper.startswith("SELECT ") or upper.startswith("WITH ")):
+            tbl_txt = ", ".join(dict.fromkeys(tables)) if tables else "the database"
+            simple_bits = [f"Looks up information from {tbl_txt}"]
+            if re.search(r"\bJOIN\b", stmt, re.IGNORECASE):
+                simple_bits.append("combines related records across tables")
+            if where_m:
+                simple_bits.append(f"filters to rows matching {where_m.group(1).strip()}")
+            if group_m:
+                simple_bits.append(f"summarizes totals by {group_m.group(1).strip()}")
+            if order_m:
+                simple_bits.append(f"sorts by {order_m.group(1).strip()}")
+            if limit_m:
+                simple_bits.append(f"shows up to {limit_m.group(1)} result(s)")
+            summary = ", ".join(simple_bits) + "."
+            if is_validated:
+                summary += " Checked for safety and ready to run."
+            return summary
+
+        if use_technical:
+            clause_tags = []
+            if re.search(r"\bJOIN\b", stmt, re.IGNORECASE):
+                clause_tags.append("JOIN")
+            if re.search(r"\bWHERE\b", stmt, re.IGNORECASE):
+                clause_tags.append("WHERE")
+            if re.search(r"\bGROUP\s+BY\b", stmt, re.IGNORECASE):
+                clause_tags.append("GROUP BY")
+            if re.search(r"\bORDER\s+BY\b", stmt, re.IGNORECASE):
+                clause_tags.append("ORDER BY")
+            if re.search(r"\bLIMIT\b", stmt, re.IGNORECASE):
+                clause_tags.append("LIMIT")
+            if clause_tags:
+                summary += f" Clauses: [{', '.join(clause_tags)}]."
         if is_validated:
             summary += " Schema and safety checks passed (execution happens only in the app)."
         else:
@@ -116,14 +183,19 @@ class SQLExplanationAgent:
         if ctx.history:
             last_sql = (ctx.history[-1].get("sql") or "").strip()
 
-        if not last_sql:
+        result_meta = ctx.last_result_meta or {}
+        if not last_sql and not result_meta.get("forecast_summary"):
             return (
                 "There is no previous SQL query in this conversation yet. "
                 "Ask a database question first, or paste the SQL you want explained."
             )
 
-        structural = self.explain_sql(last_sql, schema=ctx.schema, is_validated=True)
-        result_meta = ctx.last_result_meta or {}
+        user_prefs = getattr(ctx, "user_prefs", None)
+        structural = (
+            self.explain_sql(last_sql, schema=ctx.schema, is_validated=True, user_prefs=user_prefs)
+            if last_sql
+            else ""
+        )
         if result_meta.get("sql") and result_meta["sql"] != last_sql:
             result_meta = {}
         if result_meta:
@@ -136,11 +208,40 @@ class SQLExplanationAgent:
                     f" Only the first {result_meta.get('row_limit')} rows were shown; "
                     "additional rows were omitted."
                 )
+            if result_meta.get("insights_narrative"):
+                structural += f" Observed insights: {result_meta['insights_narrative']}"
+            for item in (result_meta.get("insights_items") or [])[:3]:
+                if item.get("possible_explanation"):
+                    structural += f" Note: {item['possible_explanation']}"
+            if result_meta.get("anomalies_summary"):
+                structural += f" Potential anomalies: {result_meta['anomalies_summary']}"
+            for anom in (result_meta.get("anomalies_items") or [])[:3]:
+                if anom.get("reason"):
+                    structural += f" Flagged record detail: {anom['reason']}"
+            if result_meta.get("forecast_summary"):
+                structural += f" Forecast summary: {result_meta['forecast_summary']}"
+            if result_meta.get("forecast_selection_reason"):
+                structural += f" Method rationale: {result_meta['forecast_selection_reason']}"
+            if result_meta.get("forecast_assumptions"):
+                structural += " Assumptions: " + " ".join(result_meta["forecast_assumptions"])
+            if result_meta.get("forecast_limitations"):
+                structural += " Limitations & uncertainty: " + " ".join(result_meta["forecast_limitations"])
+            structural = structural.strip()
 
         resolved_llm = ctx.llm_config if ctx.llm_config is not None else detect_llm_config()
         if ctx.mode in {"auto", "llm"} and resolved_llm:
+            style = getattr(user_prefs, "explanation_style", "balanced") if user_prefs else "balanced"
+            level = getattr(user_prefs, "knowledge_level", "intermediate") if user_prefs else "intermediate"
+            tone_note = (
+                "Use simple, jargon-free plain English suitable for a non-technical reader."
+                if (style == "simple" or level == "beginner")
+                else "Include technical SQL clause and execution details suitable for an advanced user."
+                if (style == "technical" or level == "expert")
+                else "Keep the explanation balanced and clear."
+            )
             system_prompt = (
                 "Explain the SQL query and any observed result metadata accurately in 2-4 plain sentences. "
+                f"{tone_note} "
                 "Do not claim the query results are verified unless execution details are provided."
             )
             user_prompt = (

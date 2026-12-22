@@ -1,9 +1,15 @@
 import json
 import random
+import re
+import sys
 from pathlib import Path
 
-
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from database.sql_safety import is_read_only_select, parse_generated_write
+
+
 RAW_DIR = ROOT / "data" / "raw"
 
 TRAIN_DOMAINS = [
@@ -145,6 +151,70 @@ TRAIN_DOMAINS = [
         },
         "nums": {"price": [300, 500, 800, 1200], "pages": [200, 350, 500, 750], "book_id": [11, 12, 13, 14]},
     },
+    {
+        "schema": {
+            "suppliers": ["supplier_id", "supplier_name", "country"],
+            "warehouses": ["warehouse_id", "warehouse_name", "region", "capacity"],
+            "shipments": ["shipment_id", "warehouse_id", "supplier_id", "units", "cost", "ship_date", "status"],
+        },
+        "primary": "shipments",
+        "singular": "shipment",
+        "id_col": "shipment_id",
+        "name_col": "status",
+        "cat_col": "status",
+        "loc_col": None,
+        "date_col": "ship_date",
+        "num1": "cost",
+        "num2": "units",
+        "strings": {
+            "status": ["Dispatched", "InTransit", "Delivered", "Delayed"],
+        },
+        "nums": {"cost": [1500, 4500, 9000, 20000], "units": [10, 25, 50, 100], "shipment_id": [301, 302, 303, 304]},
+        "join": {
+            "left": "shipments",
+            "right": "warehouses",
+            "on_left": "warehouse_id",
+            "on_right": "warehouse_id",
+            "left_col": "cost",
+            "right_col": "warehouse_name",
+        },
+        "multi_join": {
+            "t1": "shipments",
+            "t2": "warehouses",
+            "t3": "suppliers",
+            "on12": ("warehouse_id", "warehouse_id"),
+            "on13": ("supplier_id", "supplier_id"),
+            "cols": ("warehouse_name", "supplier_name", "cost"),
+        },
+    },
+    {
+        "schema": {
+            "projects": ["project_id", "project_name", "department", "budget"],
+            "tasks": ["task_id", "project_id", "assignee", "priority", "hours", "due_date"],
+        },
+        "primary": "tasks",
+        "singular": "task",
+        "id_col": "task_id",
+        "name_col": "assignee",
+        "cat_col": "priority",
+        "loc_col": None,
+        "date_col": "due_date",
+        "num1": "hours",
+        "num2": "project_id",
+        "strings": {
+            "assignee": ["Maya", "Liam", "Noah", "Zara"],
+            "priority": ["High", "Medium", "Low"],
+        },
+        "nums": {"hours": [4, 8, 16, 40], "project_id": [1, 2, 3, 4], "task_id": [401, 402, 403, 404]},
+        "join": {
+            "left": "tasks",
+            "right": "projects",
+            "on_left": "project_id",
+            "on_right": "project_id",
+            "left_col": "hours",
+            "right_col": "project_name",
+        },
+    },
 ]
 
 # Held-out unseen schemas for honest generalization evaluation
@@ -215,6 +285,66 @@ VAL_DOMAINS = [
             "city": ["Chennai", "Delhi", "Pune"],
         },
         "nums": {"salary": [45000, 55000, 70000], "age": [27, 33, 38], "employee_id": [108, 109, 110]},
+    },
+]
+
+# Unseen held-out test domains (completely disjoint schemas from TRAIN_DOMAINS and VAL_DOMAINS)
+TEST_DOMAINS = [
+    {
+        "schema": {
+            "courses": ["course_id", "course_title", "subject", "credits"],
+            "enrollments": ["enrollment_id", "course_id", "student_name", "semester", "fee", "enrolled_date"],
+        },
+        "primary": "enrollments",
+        "singular": "enrollment",
+        "id_col": "enrollment_id",
+        "name_col": "student_name",
+        "cat_col": "semester",
+        "loc_col": None,
+        "date_col": "enrolled_date",
+        "num1": "fee",
+        "num2": "credits",
+        "strings": {
+            "student_name": ["Elena", "Marcus", "Sana", "Tariq"],
+            "semester": ["Fall", "Spring", "Summer"],
+        },
+        "nums": {"fee": [500, 1200, 2500, 4000], "credits": [2, 3, 4, 5], "enrollment_id": [801, 802, 803, 804]},
+        "join": {
+            "left": "enrollments",
+            "right": "courses",
+            "on_left": "course_id",
+            "on_right": "course_id",
+            "left_col": "fee",
+            "right_col": "course_title",
+        },
+    },
+    {
+        "schema": {
+            "hotels": ["hotel_id", "hotel_name", "city", "stars"],
+            "bookings": ["booking_id", "hotel_id", "guest_name", "nights", "total_price", "checkin_date"],
+        },
+        "primary": "bookings",
+        "singular": "booking",
+        "id_col": "booking_id",
+        "name_col": "guest_name",
+        "cat_col": "nights",
+        "loc_col": None,
+        "date_col": "checkin_date",
+        "num1": "total_price",
+        "num2": "nights",
+        "strings": {
+            "guest_name": ["Nadia", "Omar", "Chloe", "Dev"],
+            "nights": ["1", "2", "3", "5"],
+        },
+        "nums": {"total_price": [2500, 6000, 12000, 24000], "nights": [1, 2, 3, 5], "booking_id": [901, 902, 903, 904]},
+        "join": {
+            "left": "bookings",
+            "right": "hotels",
+            "on_left": "hotel_id",
+            "on_right": "hotel_id",
+            "left_col": "total_price",
+            "right_col": "hotel_name",
+        },
     },
 ]
 
@@ -1190,6 +1320,248 @@ def _build_examples_for_domain(domain, rng):
         f"Rename {t}.{name_col} as full_name",
     ), f"ALTER TABLE `{t}` RENAME COLUMN `{name_col}` TO `full_name`")
 
+    # 10. Advanced SQL Operations (Part 2 A-H: OFFSET, NOT LIKE/IN/BETWEEN, Joins, EXISTS, Window, CTE, CASE, Set Ops, Date/String/Math, Upsert, Index)
+    def add_dialect(category, questions, sql, dialect="sqlite"):
+        for q in questions:
+            samples.append({
+                "category": category,
+                "schema": schema,
+                "dialect": dialect,
+                "question": q,
+                "sql": sql,
+            })
+
+    # OFFSET & Pagination
+    add_variants("order_limit", (
+        f"Show 5 {t} sorted by {n1} descending skipping the first 5",
+        f"Paginate {t} by {n1} desc with limit 5 and offset 5",
+    ), f"SELECT * FROM `{t}` ORDER BY `{n1}` DESC LIMIT 5 OFFSET 5")
+
+    # NOT LIKE, NOT IN, NOT BETWEEN, Nested conditions
+    add_variants("filter", (
+        f"Find {t} where {name_col} does not contain '{name_val[:3]}'",
+        f"Exclude {t} whose {name_col} matches '%{name_val[:3]}%'",
+    ), f"SELECT * FROM `{t}` WHERE `{name_col}` NOT LIKE '%{name_val[:3]}%'")
+    if len(cat_vals) >= 2:
+        c1, c2 = cat_vals[0], cat_vals[1]
+        add_variants("filter", (
+            f"Find {t} where {cat_col} is not in '{c1}', '{c2}'",
+            f"Exclude {t} with {cat_col} '{c1}' or '{c2}'",
+        ), f"SELECT * FROM `{t}` WHERE `{cat_col}` NOT IN ('{c1}', '{c2}')")
+    add_variants("filter", (
+        f"Show {t} where {n2} is not between {low} and {high}",
+        f"Find {t} with {n2} outside {low} to {high}",
+    ), f"SELECT * FROM `{t}` WHERE `{n2}` NOT BETWEEN {low} AND {high}")
+    add_variants("filter_compound", (
+        f"Show {t} where ({n1} > {nv1} and {cat_col} = '{cv1}') or {n2} < {nv2}",
+        f"Find {t} matching either {n1} above {nv1} with {cat_col} '{cv1}', or {n2} under {nv2}",
+    ), f"SELECT * FROM `{t}` WHERE (`{n1}` > {nv1} AND `{cat_col}` = '{cv1}') OR `{n2}` < {nv2}")
+
+    # Advanced Joins (LEFT, RIGHT, CROSS, SELF, Ranked Join Aggregation, 3-table Join)
+    if "join" in domain:
+        j = domain["join"]
+        lt, rt = j["left"], j["right"]
+        lo, ro = j["on_left"], j["on_right"]
+        lc, rc = j["left_col"], j["right_col"]
+
+        for k in (3, 5):
+            add_variants("join", (
+                f"Show the top {k} {rt} by total {lt}",
+                f"Which {k} {rt} have the most {lt}",
+                f"List the {k} highest-ranking {rt} based on their {lt} count",
+                f"Find the {rt} with the greatest number of {lt}, limited to {k}",
+            ), (
+                f"SELECT `{rt}`.`{rc}`, COUNT(*) AS total_count "
+                f"FROM `{lt}` INNER JOIN `{rt}` ON `{lt}`.`{lo}` = `{rt}`.`{ro}` "
+                f"GROUP BY `{rt}`.`{rc}` ORDER BY total_count DESC LIMIT {k}"
+            ))
+        add_variants("join", (
+            f"Show all {rt} including those with no matching {lt}",
+            f"Left join {rt} with {lt} on {ro} and return {rc} and {lc}",
+        ), (
+            f"SELECT `{rt}`.`{rc}`, `{lt}`.`{lc}` "
+            f"FROM `{rt}` LEFT JOIN `{lt}` ON `{rt}`.`{ro}` = `{lt}`.`{lo}`"
+        ))
+        add_dialect("join", (
+            f"Right join {lt} with {rt} on {lo} showing {rc} and {lc}",
+        ), (
+            f"SELECT `{rt}`.`{rc}`, `{lt}`.`{lc}` "
+            f"FROM `{lt}` RIGHT JOIN `{rt}` ON `{lt}`.`{lo}` = `{rt}`.`{ro}`"
+        ), dialect="mysql")
+        add_variants("join", (
+            f"Pair every {rt} {rc} with every {lt} {lc} using a cross join",
+        ), (
+            f"SELECT `{rt}`.`{rc}`, `{lt}`.`{lc}` FROM `{rt}` CROSS JOIN `{lt}`"
+        ))
+        add_variants("subquery", (
+            f"Show {rt} that have at least one matching {lt} using EXISTS",
+            f"Find {rt} where an associated {lt} exists",
+        ), (
+            f"SELECT * FROM `{rt}` WHERE EXISTS "
+            f"(SELECT 1 FROM `{lt}` WHERE `{lt}`.`{lo}` = `{rt}`.`{ro}`)"
+        ))
+        add_variants("subquery", (
+            f"Find {rt} with no matching {lt} using NOT EXISTS",
+            f"Which {rt} have zero {lt}",
+        ), (
+            f"SELECT * FROM `{rt}` WHERE NOT EXISTS "
+            f"(SELECT 1 FROM `{lt}` WHERE `{lt}`.`{lo}` = `{rt}`.`{ro}`)"
+        ))
+
+    if "multi_join" in domain:
+        mj = domain["multi_join"]
+        t1, t2, t3 = mj["t1"], mj["t2"], mj["t3"]
+        a1, a2 = mj["on12"]
+        b1, b3 = mj["on13"]
+        c2, c3, c1 = mj["cols"]
+        add_variants("join", (
+            f"Join {t1}, {t2}, and {t3} to show {c2}, {c3}, and {c1}",
+            f"Combine {t1} with both {t2} and {t3} showing {c2}, {c3}, and {c1}",
+        ), (
+            f"SELECT `{t2}`.`{c2}`, `{t3}`.`{c3}`, `{t1}`.`{c1}` "
+            f"FROM `{t1}` INNER JOIN `{t2}` ON `{t1}`.`{a1}` = `{t2}`.`{a2}` "
+            f"INNER JOIN `{t3}` ON `{t1}`.`{b1}` = `{t3}`.`{b3}`"
+        ))
+
+    add_variants("join", (
+        f"Self join {t} to find pairs sharing the same {cat_col}",
+    ), (
+        f"SELECT a.`{name_col}`, b.`{name_col}` FROM `{t}` AS a "
+        f"INNER JOIN `{t}` AS b ON a.`{cat_col}` = b.`{cat_col}` AND a.`{id_col}` < b.`{id_col}`"
+    ))
+
+    # Correlated subquery
+    add_variants("subquery", (
+        f"Find {t} whose {n1} exceeds the average {n1} in their own {cat_col}",
+    ), (
+        f"SELECT * FROM `{t}` AS outer_t WHERE `{n1}` > "
+        f"(SELECT AVG(`{n1}`) FROM `{t}` AS inner_t WHERE inner_t.`{cat_col}` = outer_t.`{cat_col}`)"
+    ))
+
+    # CASE WHEN & Conditional Aggregation
+    add_variants("advanced_sql", (
+        f"Classify each {s} in {t} as High or Standard based on {n1} > {nv1}",
+        f"Label {t} rows with CASE WHEN {n1} > {nv1} then High else Standard",
+    ), (
+        f"SELECT `{name_col}`, CASE WHEN `{n1}` > {nv1} THEN 'High' ELSE 'Standard' END AS tier "
+        f"FROM `{t}`"
+    ))
+    add_variants("advanced_sql", (
+        f"Count high and standard {t} by {cat_col} where high means {n1} > {nv1}",
+    ), (
+        f"SELECT `{cat_col}`, "
+        f"SUM(CASE WHEN `{n1}` > {nv1} THEN 1 ELSE 0 END) AS high_count, "
+        f"SUM(CASE WHEN `{n1}` <= {nv1} THEN 1 ELSE 0 END) AS standard_count "
+        f"FROM `{t}` GROUP BY `{cat_col}`"
+    ))
+
+    # CTE & Recursive CTE
+    add_variants("cte", (
+        f"Using a CTE, find {cat_col} groups in {t} where total {n1} exceeds {nv1}",
+        f"With a common table expression, get {cat_col} totals above {nv1} in {t}",
+    ), (
+        f"WITH grouped_totals AS (SELECT `{cat_col}`, SUM(`{n1}`) AS total_value FROM `{t}` GROUP BY `{cat_col}`) "
+        f"SELECT * FROM grouped_totals WHERE total_value > {nv1}"
+    ))
+    add_variants("cte", (
+        f"Generate numbers from 1 to 5 using a recursive CTE for {t}",
+    ), (
+        "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 5) SELECT n FROM seq"
+    ))
+
+    # Window Functions (ROW_NUMBER, RANK, DENSE_RANK, Running Total)
+    add_variants("window", (
+        f"Assign a row number to each {s} in {t} within each {cat_col} ordered by {n1} desc",
+        f"Use ROW_NUMBER partitioned by {cat_col} ordered by {n1} descending in {t}",
+    ), (
+        f"SELECT `{name_col}`, `{cat_col}`, `{n1}`, "
+        f"ROW_NUMBER() OVER (PARTITION BY `{cat_col}` ORDER BY `{n1}` DESC) AS row_num "
+        f"FROM `{t}`"
+    ))
+    add_variants("window", (
+        f"Rank all {t} by {n1} descending using RANK",
+    ), (
+        f"SELECT `{name_col}`, `{n1}`, RANK() OVER (ORDER BY `{n1}` DESC) AS rank_pos FROM `{t}`"
+    ))
+    add_variants("window", (
+        f"Rank all {t} by {n1} descending using DENSE_RANK",
+    ), (
+        f"SELECT `{name_col}`, `{n1}`, DENSE_RANK() OVER (ORDER BY `{n1}` DESC) AS dense_pos FROM `{t}`"
+    ))
+    add_variants("window", (
+        f"Compute a running total of {n1} ordered by {id_col} in {t}",
+        f"Show cumulative {n1} across {t} ordered by {id_col}",
+    ), (
+        f"SELECT `{id_col}`, `{n1}`, SUM(`{n1}`) OVER (ORDER BY `{id_col}`) AS running_total FROM `{t}`"
+    ))
+
+    # Set operations: UNION, UNION ALL, INTERSECT, EXCEPT
+    if len(cat_vals) >= 2:
+        c1, c2 = cat_vals[0], cat_vals[1]
+        add_variants("set_ops", (
+            f"Combine {t} with {cat_col} '{c1}' and {t} with {cat_col} '{c2}' using UNION",
+        ), (
+            f"SELECT `{name_col}` FROM `{t}` WHERE `{cat_col}` = '{c1}' "
+            f"UNION SELECT `{name_col}` FROM `{t}` WHERE `{cat_col}` = '{c2}'"
+        ))
+        add_variants("set_ops", (
+            f"Combine {t} with {cat_col} '{c1}' and {t} with {cat_col} '{c2}' keeping duplicates with UNION ALL",
+        ), (
+            f"SELECT `{name_col}` FROM `{t}` WHERE `{cat_col}` = '{c1}' "
+            f"UNION ALL SELECT `{name_col}` FROM `{t}` WHERE `{cat_col}` = '{c2}'"
+        ))
+        add_variants("set_ops", (
+            f"Find {t} names in {cat_col} '{c1}' that also appear in {n1} > {nv1} using INTERSECT",
+        ), (
+            f"SELECT `{name_col}` FROM `{t}` WHERE `{cat_col}` = '{c1}' "
+            f"INTERSECT SELECT `{name_col}` FROM `{t}` WHERE `{n1}` > {nv1}"
+        ))
+        add_variants("set_ops", (
+            f"Find {t} names in {cat_col} '{c1}' excluding those with {n1} > {nv1} using EXCEPT",
+        ), (
+            f"SELECT `{name_col}` FROM `{t}` WHERE `{cat_col}` = '{c1}' "
+            f"EXCEPT SELECT `{name_col}` FROM `{t}` WHERE `{n1}` > {nv1}"
+        ))
+
+    # String, Math, NULL handling, and Dialect Date operations
+    add_variants("functions", (
+        f"Show uppercase {name_col} and rounded {n1} to 2 decimals from {t}",
+    ), f"SELECT UPPER(`{name_col}`), ROUND(`{n1}`, 2) FROM `{t}`")
+    add_variants("functions", (
+        f"Show {name_col} and COALESCE of {cat_col} with 'Unknown' in {t}",
+    ), f"SELECT `{name_col}`, COALESCE(`{cat_col}`, 'Unknown') FROM `{t}`")
+
+    date_col = domain.get("date_col")
+    if date_col:
+        add_dialect("date_ops", (
+            f"Group total {n1} by month in {t}",
+            f"Show monthly {n1} totals from {t}",
+        ), f"SELECT strftime('%Y-%m', `{date_col}`) AS month, SUM(`{n1}`) AS total_value FROM `{t}` GROUP BY month ORDER BY month ASC", dialect="sqlite")
+        add_dialect("date_ops", (
+            f"Group total {n1} by month in {t}",
+            f"Show monthly {n1} totals from {t}",
+        ), f"SELECT DATE_FORMAT(`{date_col}`, '%Y-%m') AS month, SUM(`{n1}`) AS total_value FROM `{t}` GROUP BY month ORDER BY month ASC", dialect="mysql")
+
+    # Dialect-specific Upsert & Replace + DDL Indexes & Constraints
+    add_dialect("insert", (
+        f"Upsert {s} with {id_col} {id_v}, {name_col} '{name_val}', and {n1} {nv1} into {t}",
+    ), f"INSERT INTO `{t}` (`{id_col}`, `{name_col}`, `{n1}`) VALUES ({id_v}, '{name_val}', {nv1}) ON CONFLICT(`{id_col}`) DO UPDATE SET `{n1}` = {nv1}", dialect="sqlite")
+    add_dialect("insert", (
+        f"Upsert {s} with {id_col} {id_v}, {name_col} '{name_val}', and {n1} {nv1} into {t}",
+    ), f"INSERT INTO `{t}` (`{id_col}`, `{name_col}`, `{n1}`) VALUES ({id_v}, '{name_val}', {nv1}) ON DUPLICATE KEY UPDATE `{n1}` = {nv1}", dialect="mysql")
+    add_variants("insert", (
+        f"Replace {s} with {id_col} {id_v}, {name_col} '{name_val}', and {n1} {nv1} in {t}",
+    ), f"REPLACE INTO `{t}` (`{id_col}`, `{name_col}`, `{n1}`) VALUES ({id_v}, '{name_val}', {nv1})")
+    add_variants("ddl", (
+        f"Create an index on {t} for column {cat_col}",
+    ), f"CREATE INDEX `idx_{t}_{cat_col}` ON `{t}` (`{cat_col}`)")
+    add_variants("ddl", (
+        f"Drop index idx_{t}_{cat_col} from {t}",
+    ), f"DROP INDEX `idx_{t}_{cat_col}`")
+    add_dialect("ddl", (
+        f"Truncate table {t}",
+    ), f"TRUNCATE TABLE `{t}`", dialect="mysql")
+
     return samples
 
 
@@ -1403,6 +1775,43 @@ def _example_key(item):
     )
 
 
+def _validate_dataset_item(item):
+    """Validate SQL examples against their schema before persisting training/eval datasets."""
+    if item.get("task") == "database_qa":
+        return bool(item.get("question") and item.get("answer"))
+    sql = (item.get("sql") or "").strip()
+    if not sql:
+        return False
+    # Basic balanced parentheses and non-empty question
+    if not item.get("question") or sql.count("(") != sql.count(")"):
+        return False
+
+    schema = item.get("schema") or {}
+    schema_names = {name.lower() for name in schema}
+    cleaned = re.sub(r"'(?:''|[^'])*'", "''", sql)
+
+    # Validate normal SELECT table references. CTE names are intentionally skipped.
+    if is_read_only_select(sql) and not re.search(r"\bWITH\b", cleaned, re.IGNORECASE):
+        for table in re.findall(
+            r"\b(?:FROM|JOIN)\s+`?([A-Za-z_][A-Za-z0-9_]*)`?",
+            cleaned,
+            re.IGNORECASE,
+        ):
+            if table.lower() not in schema_names:
+                return False
+
+    # Validate write/DDL targets when the SQL safety parser supports the operation.
+    if re.match(r"^(?:INSERT|UPDATE|DELETE|CREATE TABLE|ALTER TABLE|DROP TABLE)", sql, re.IGNORECASE):
+        try:
+            operation = parse_generated_write(sql, schema)
+        except Exception:
+            return False
+        table = operation.get("table")
+        if table and table.lower() not in schema_names:
+            return False
+    return True
+
+
 def generate_datasets(seed=42):
     RAW_DIR.mkdir(parents=True, exist_ok=True)
     rng = random.Random(seed)
@@ -1415,14 +1824,20 @@ def generate_datasets(seed=42):
     for domain in VAL_DOMAINS:
         val_samples.extend(_build_examples_for_domain(domain, rng))
 
+    test_samples = []
+    for domain in TEST_DOMAINS:
+        test_samples.extend(_build_examples_for_domain(domain, rng))
+
     database_qa_train, database_qa_val = _build_database_qa_examples()
     train_samples.extend(database_qa_train)
     val_samples.extend(database_qa_val)
 
-    # Deduplicate by (question, sql)
+    # Validate & deduplicate by (question, sql, schema, dialect)
     seen = set()
     unique_train = []
     for item in train_samples:
+        if not _validate_dataset_item(item):
+            continue
         key = _example_key(item)
         if key not in seen:
             seen.add(key)
@@ -1430,13 +1845,25 @@ def generate_datasets(seed=42):
 
     unique_val = []
     for item in val_samples:
+        if not _validate_dataset_item(item):
+            continue
         key = _example_key(item)
         if key not in seen:
             seen.add(key)
             unique_val.append(item)
 
+    unique_test = []
+    for item in test_samples:
+        if not _validate_dataset_item(item):
+            continue
+        key = _example_key(item)
+        if key not in seen:
+            seen.add(key)
+            unique_test.append(item)
+
     rng.shuffle(unique_train)
     rng.shuffle(unique_val)
+    rng.shuffle(unique_test)
     for item in (
         CUSTOM_TRAINING_EXAMPLES
         + POSITIONAL_INSERT_TRAINING_EXAMPLES
@@ -1450,6 +1877,7 @@ def generate_datasets(seed=42):
 
     train_path = RAW_DIR / "train.jsonl"
     val_path = RAW_DIR / "val.jsonl"
+    test_path = RAW_DIR / "test.jsonl"
 
     with open(train_path, "w", encoding="utf-8") as f:
         for item in unique_train:
@@ -1459,8 +1887,13 @@ def generate_datasets(seed=42):
         for item in unique_val:
             f.write(json.dumps(item) + "\n")
 
+    with open(test_path, "w", encoding="utf-8") as f:
+        for item in unique_test:
+            f.write(json.dumps(item) + "\n")
+
     print(f"Generated {len(unique_train)} train examples -> {train_path}")
     print(f"Generated {len(unique_val)} val examples -> {val_path}")
+    print(f"Generated {len(unique_test)} test examples -> {test_path}")
     return train_path, val_path
 
 

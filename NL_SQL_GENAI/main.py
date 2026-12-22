@@ -80,7 +80,7 @@ def main():
 
         from training.train import train
 
-        train()
+        train(regenerate_data=True)
 
     elif args.mode == "evaluate":
 

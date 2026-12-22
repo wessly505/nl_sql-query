@@ -1,12 +1,14 @@
 from dataclasses import dataclass
 import re
 
+from agents.context_agent import parse_sql_state
 from model.llm_engine import _call_chat_llm, detect_llm_config, generate_sql_with_llm
 from model.query_generator import (
     _explicit_table_from_question,
     _generate_with_local_transformer,
     _generate_with_rules,
     _insert_sql,
+    _old_to_new_update_sql,
     _references_table,
     _unmatched_explicit_table,
     has_spelled_number_comparison,
@@ -49,6 +51,87 @@ def _merge_prior_where_if_needed(sql, prior_where, question):
         idx = m_tail.start()
         return f"{sql[:idx].rstrip()} WHERE {prior_where} {sql[idx:].lstrip()}"
     return f"{sql.rstrip()} WHERE {prior_where}"
+
+
+def _preserve_follow_up_clauses(candidate_sql, ctx):
+    """Ensure follow-up SQL retains preserved JOIN/GROUP BY/ORDER BY/LIMIT/WHERE clauses."""
+    resolved_sql = getattr(ctx, "resolved_follow_up_sql", None)
+    if not resolved_sql:
+        return candidate_sql, False
+    cand_state = parse_sql_state(candidate_sql)
+    target_state = parse_sql_state(resolved_sql)
+    if cand_state is None or target_state is None:
+        return resolved_sql, True
+
+    preserved_ok = (
+        cand_state.limit == target_state.limit
+        and bool(cand_state.group_by) == bool(target_state.group_by)
+        and bool(cand_state.order_by) == bool(target_state.order_by)
+        and len(cand_state.tables) >= len(target_state.tables)
+        and len(cand_state.where_conditions) >= len(target_state.where_conditions)
+    )
+    if preserved_ok:
+        return candidate_sql, False
+    return resolved_sql, True
+
+
+def _build_llm_follow_up_context(ctx, memory_text):
+    parts = [memory_text] if memory_text else []
+    if getattr(ctx, "follow_up_base_sql", ""):
+        parts.append(
+            "Active Follow-Up Context:\n"
+            f"- Previous SQL: {ctx.follow_up_base_sql}\n"
+            f"- Resolved Standalone Request: {ctx.effective_question or ctx.question}\n"
+            + (f"- Modification Summary: {ctx.follow_up_summary}\n" if ctx.follow_up_summary else "")
+            + "- Preserve all unrelated filters, joins, grouping, and sorting from Previous SQL."
+        )
+    return "\n\n".join(p for p in parts if p)
+
+
+def _build_transformer_input(ctx, effective_question):
+    """Compose original, normalized, structured, and relevant follow-up context."""
+    understanding = getattr(ctx, "input_understanding", None) or {}
+    original_question = understanding.get("original_question") or ctx.question
+    parts = [f"Original user input: {original_question}"]
+    if effective_question and effective_question != original_question:
+        parts.append(f"AI-normalized instruction: {effective_question}")
+    if understanding:
+        structured_parts = []
+        operation = understanding.get("operation")
+        table = understanding.get("table") or (
+            understanding.get("tables") or [None]
+        )[0]
+        if operation:
+            structured_parts.append(f"operation {operation}")
+        if table:
+            structured_parts.append(f"table {table}")
+        assignments = understanding.get("assignments") or {}
+        if assignments:
+            structured_parts.append(
+                "assignments "
+                + ", ".join(f"{col}={value}" for col, value in assignments.items())
+            )
+        conditions = understanding.get("conditions") or []
+        if conditions:
+            structured_parts.append(
+                "conditions "
+                + ", ".join(
+                    f"{item.get('column')} {item.get('operator', '=')} {item.get('value')}"
+                    for item in conditions
+                    if isinstance(item, dict)
+                )
+            )
+        if structured_parts:
+            parts.append("Structured intent: " + "; ".join(structured_parts))
+    memory_text = getattr(ctx.memory_context, "prompt_context_text", None)
+    relevant_context = (
+        _build_llm_follow_up_context(ctx, memory_text)
+        if getattr(ctx, "follow_up_base_sql", "")
+        else ""
+    )
+    if relevant_context:
+        parts.append(f"Relevant conversation context:\n{relevant_context}")
+    return "\n".join(parts)
 
 
 def _check_expected_write_verb(question, sql):
@@ -118,8 +201,18 @@ class SQLGenerationAgent:
 
         schema_for_gen = schema_ctx.relevant_schema or schema_ctx.full_schema
 
+        sql = _old_to_new_update_sql(effective_question, schema_for_gen)
+        if sql is not None:
+            return GenerationResult(
+                sql=sql,
+                engine="Deterministic Schema Rules",
+                explanation="Mapped the old and new values to the active schema.",
+                attempts=1,
+                used_llm=False,
+            )
+
         if has_spelled_number_comparison(effective_question):
-            sql = _generate_with_rules(effective_question, schema_for_gen)
+            sql = _generate_with_rules(effective_question, schema_for_gen, dialect=ctx.dialect)
             if sql is None:
                 raise ValueError(
                     "Could not safely interpret the written-out number in this filter."
@@ -140,11 +233,9 @@ class SQLGenerationAgent:
                 re.IGNORECASE,
             )
         ):
-            table_metadata = (
-                ctx.adapter.get_table_metadata()
-                if ctx.adapter is not None
-                else None
-            )
+            table_metadata = ctx.table_metadata
+            if table_metadata is None and ctx.adapter is not None:
+                table_metadata = ctx.adapter.get_table_metadata()
             sql = _insert_sql(
                 effective_question,
                 schema_for_gen,
@@ -159,6 +250,11 @@ class SQLGenerationAgent:
                     used_llm=False,
                 )
 
+        memory_text = _build_llm_follow_up_context(
+            ctx, getattr(ctx.memory_context, "prompt_context_text", None)
+        )
+        transformer_input = _build_transformer_input(ctx, effective_question)
+
         if mode == "llm":
             if not resolved_llm:
                 raise ValueError(
@@ -166,7 +262,7 @@ class SQLGenerationAgent:
                     "provider in the sidebar, or set environment variables."
                 )
             res = generate_sql_with_llm(
-                question=ctx.question,
+                question=effective_question,
                 schema=schema_for_gen,
                 llm_config=resolved_llm,
                 dialect=ctx.dialect,
@@ -174,6 +270,7 @@ class SQLGenerationAgent:
                 history=ctx.history,
                 validator=None,
                 max_repairs=0,
+                memory_context_text=memory_text,
             )
             return GenerationResult(
                 sql=res["sql"],
@@ -185,17 +282,33 @@ class SQLGenerationAgent:
 
         if mode == "neural":
             _unmatched_explicit_table(effective_question, schema_ctx.full_schema)
+            t_meta = None
+            s_vals = None
+            if ctx.adapter is not None:
+                try:
+                    t_meta = ctx.adapter.get_table_metadata()
+                except Exception:
+                    t_meta = None
+                try:
+                    s_vals = ctx.adapter.get_sample_values(max_values=10)
+                except Exception:
+                    s_vals = None
             sql = _generate_with_local_transformer(
-                effective_question,
+                transformer_input,
                 schema_for_gen,
                 ctx.model,
                 ctx.tokenizer,
                 ctx.device,
                 dialect=ctx.dialect,
+                table_metadata=t_meta,
+                foreign_keys=schema_ctx.foreign_keys,
+                sample_values=s_vals,
+                structured_intent=ctx.input_understanding,
             )
             sql = _merge_prior_where_if_needed(sql, prior_where, ctx.question)
+            sql, patched = _preserve_follow_up_clauses(sql, ctx)
             expected_table = _explicit_table_from_question(effective_question, schema_ctx.full_schema)
-            if expected_table and not _references_table(sql, expected_table) and not any(
+            if not patched and expected_table and not _references_table(sql, expected_table) and not any(
                 sql.upper().startswith(prefix) for prefix in ("INSERT ", "UPDATE ", "DELETE ", "CREATE ", "ALTER ", "DROP ")
             ):
                 raise ValueError(
@@ -204,13 +317,19 @@ class SQLGenerationAgent:
             return GenerationResult(
                 sql=sql,
                 engine="Local PyTorch Transformer (Schema-Grounded)",
-                explanation="Generated locally by the schema-conditioned PyTorch Transformer.",
+                explanation=(
+                    f"Generated by Local PyTorch Transformer with follow-up context ({ctx.follow_up_summary})."
+                    if patched and ctx.follow_up_summary
+                    else "Generated locally by the schema-conditioned PyTorch Transformer."
+                ),
                 attempts=1,
                 used_llm=False,
             )
 
         if mode == "rules":
-            sql = _generate_with_rules(effective_question, schema_ctx.full_schema)
+            sql = getattr(ctx, "resolved_follow_up_sql", None) or _generate_with_rules(
+                effective_question, schema_ctx.full_schema, dialect=ctx.dialect
+            )
             if sql is None:
                 raise ValueError(
                     "Deterministic Schema Rules could not match this request. "
@@ -220,7 +339,7 @@ class SQLGenerationAgent:
             return GenerationResult(
                 sql=sql,
                 engine="Deterministic Schema Rules",
-                explanation="Matched directly against active database schema rules.",
+                explanation=ctx.follow_up_summary or "Matched directly against active database schema rules.",
                 attempts=1,
                 used_llm=False,
             )
@@ -230,23 +349,43 @@ class SQLGenerationAgent:
         if ctx.model is not None and ctx.tokenizer is not None and ctx.device is not None:
             try:
                 _unmatched_explicit_table(effective_question, schema_ctx.full_schema)
+                t_meta = None
+                s_vals = None
+                if ctx.adapter is not None:
+                    try:
+                        t_meta = ctx.adapter.get_table_metadata()
+                    except Exception:
+                        t_meta = None
+                    try:
+                        s_vals = ctx.adapter.get_sample_values(max_values=10)
+                    except Exception:
+                        s_vals = None
                 sql = _generate_with_local_transformer(
-                    effective_question,
+                    transformer_input,
                     schema_for_gen,
                     ctx.model,
                     ctx.tokenizer,
                     ctx.device,
                     dialect=ctx.dialect,
+                    table_metadata=t_meta,
+                    foreign_keys=schema_ctx.foreign_keys,
+                    sample_values=s_vals,
+                    structured_intent=ctx.input_understanding,
                 )
                 sql = _merge_prior_where_if_needed(sql, prior_where, ctx.question)
+                sql, patched = _preserve_follow_up_clauses(sql, ctx)
                 _check_expected_write_verb(effective_question, sql)
                 expected_table = _explicit_table_from_question(effective_question, schema_ctx.full_schema)
-                if expected_table and sql.upper().startswith("SELECT ") and not _references_table(sql, expected_table):
+                if not patched and expected_table and sql.upper().startswith("SELECT ") and not _references_table(sql, expected_table):
                     raise ValueError(f"Transformer selected wrong table instead of '{expected_table}'.")
                 return GenerationResult(
                     sql=sql,
                     engine="Local PyTorch Transformer (Primary)",
-                    explanation="Generated by the schema-grounded local PyTorch Transformer.",
+                    explanation=(
+                        f"Generated by Local PyTorch Transformer with follow-up context ({ctx.follow_up_summary})."
+                        if patched and ctx.follow_up_summary
+                        else "Generated by the schema-grounded local PyTorch Transformer."
+                    ),
                     attempts=1,
                     used_llm=False,
                 )
@@ -257,7 +396,7 @@ class SQLGenerationAgent:
         if resolved_llm:
             try:
                 res = generate_sql_with_llm(
-                    question=ctx.question,
+                    question=effective_question,
                     schema=schema_for_gen,
                     llm_config=resolved_llm,
                     dialect=ctx.dialect,
@@ -265,6 +404,7 @@ class SQLGenerationAgent:
                     history=ctx.history,
                     validator=None,
                     max_repairs=0,
+                    memory_context_text=memory_text,
                 )
                 note = f"Fallback after Transformer ({transformer_error})" if transformer_error else ""
                 return GenerationResult(
@@ -277,7 +417,9 @@ class SQLGenerationAgent:
             except Exception as exc:
                 llm_error = str(exc)
 
-        sql = _generate_with_rules(effective_question, schema_ctx.full_schema)
+        sql = getattr(ctx, "resolved_follow_up_sql", None) or _generate_with_rules(
+            effective_question, schema_ctx.full_schema, dialect=ctx.dialect
+        )
         if sql is not None:
             sql = _merge_prior_where_if_needed(sql, prior_where, ctx.question)
             return GenerationResult(
@@ -306,8 +448,10 @@ class SQLGenerationAgent:
                 "provider in the sidebar to answer general questions."
             )
 
+        memory_text = getattr(ctx.memory_context, "prompt_context_text", "") if ctx.memory_context else ""
         system_prompt = (
             "You are a helpful, concise assistant. Answer the user's general question "
             "directly. Do not fabricate or execute database queries."
         )
-        return _call_chat_llm(system_prompt, ctx.question, resolved_llm).strip()
+        prompt_text = f"{memory_text}\n\nUser Question: {ctx.question}" if memory_text else ctx.question
+        return _call_chat_llm(system_prompt, prompt_text, resolved_llm).strip()

@@ -1,0 +1,41 @@
+from database.health_monitor import (
+    DatabaseHealthMonitor,
+    HealthCheckResult,
+    HealthConfig,
+    QueryMetricRecord,
+    classify_database_error,
+    redact_sensitive_db_info,
+)
+from database.rbac import (
+    AuthContext,
+    RBACManager,
+    ROLE_ADMIN,
+    ROLE_ANALYST,
+    ROLE_DBA,
+    ROLE_PERMISSIONS,
+    ROLE_READ_ONLY,
+    VALID_ROLES,
+    authorize_sql,
+    hash_password,
+    verify_password,
+)
+
+__all__ = [
+    "AuthContext",
+    "DatabaseHealthMonitor",
+    "HealthCheckResult",
+    "HealthConfig",
+    "QueryMetricRecord",
+    "RBACManager",
+    "ROLE_ADMIN",
+    "ROLE_ANALYST",
+    "ROLE_DBA",
+    "ROLE_PERMISSIONS",
+    "ROLE_READ_ONLY",
+    "VALID_ROLES",
+    "authorize_sql",
+    "classify_database_error",
+    "hash_password",
+    "redact_sensitive_db_info",
+    "verify_password",
+]

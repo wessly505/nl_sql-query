@@ -3,3 +3,4 @@ numpy
 pandas
 streamlit
 mysql-connector-python>=9,<10
+faster-whisper>=1.1,<2

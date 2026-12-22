@@ -12,6 +12,11 @@ from model.llm_engine import detect_llm_config, generate_sql_with_llm
 _IDENTIFIER_PATTERN = r"(?:`[A-Za-z_][A-Za-z0-9_]*`|[A-Za-z_][A-Za-z0-9_]*)"
 
 
+def _alias_regex(alias):
+    parts = [re.escape(part) for part in re.split(r"[_\s]+", alias) if part]
+    return r"[\s_-]+".join(parts) if parts else re.escape(alias)
+
+
 def _table_matches_list(question, schema):
     lowered = question.lower()
     matches = []
@@ -23,7 +28,7 @@ def _table_matches_list(question, schema):
         elif normalized.endswith("s"):
             aliases.add(normalized[:-1])
         for alias in aliases:
-            pattern = re.sub(r"[_\s]+", lambda _: r"[\s_-]+", re.escape(alias))
+            pattern = _alias_regex(alias)
             for match in re.finditer(rf"(?<!\w){pattern}(?!\w)", lowered):
                 matches.append((match.end() - match.start(), match.start(), table))
     return matches
@@ -67,7 +72,9 @@ def _column_aliases(columns, table=None):
         elif not normalized.endswith("s"):
             column_aliases.add(normalized + "s")
         if normalized == "salary":
-            column_aliases.update({"pay", "paid", "wage", "compensation"})
+            column_aliases.update(
+                {"pay", "paid", "wage", "compensation", "earning", "earnings"}
+            )
         for alias in column_aliases:
             aliases[alias] = column
         if table and normalized.endswith("_id"):
@@ -88,7 +95,7 @@ def _find_column(question, columns):
     lowered = question.lower()
     matches = []
     for alias, column in _column_aliases(columns).items():
-        pattern = re.sub(r"\s+", lambda _: r"[\s_-]+", re.escape(alias))
+        pattern = _alias_regex(alias)
         for match in re.finditer(rf"(?<!\w){pattern}(?!\w)", lowered):
             matches.append((match.end() - match.start(), column, match.start()))
     if not matches:
@@ -108,7 +115,7 @@ def _mentioned_columns(question, columns):
     lowered = question.lower()
     matches = []
     for alias, column in _column_aliases(columns).items():
-        pattern = re.sub(r"\s+", lambda _: r"[\s_-]+", re.escape(alias))
+        pattern = _alias_regex(alias)
         for match in re.finditer(rf"(?<!\w){pattern}(?!\w)", lowered):
             matches.append((match.start(), match.end(), column))
     matches.sort(key=lambda item: (item[0], -(item[1] - item[0])))
@@ -267,7 +274,47 @@ def _literal(value):
     return "'" + value.replace("'", "''") + "'"
 
 
-def _where_clause(question, columns, table=None):
+def _relative_date_condition(col_ref, raw_period, dialect="MySQL"):
+    low = (raw_period or "").lower().strip()
+    is_mysql = str(dialect).lower() == "mysql"
+    m_days = re.search(r"\b(?:last|past)\s+(\d+)\s+days?\b", low)
+    if m_days:
+        n_days = int(m_days.group(1))
+        if is_mysql:
+            return f"{col_ref} >= DATE_SUB(CURDATE(), INTERVAL {n_days} DAY)"
+        return f"{col_ref} >= DATE('now', '-{n_days} days')"
+    if "last month" in low or "past month" in low:
+        if is_mysql:
+            return (
+                f"{col_ref} >= DATE_FORMAT(DATE_SUB(CURDATE(), INTERVAL 1 MONTH), '%Y-%m-01') "
+                f"AND {col_ref} < DATE_FORMAT(CURDATE(), '%Y-%m-01')"
+            )
+        return (
+            f"{col_ref} >= DATE('now', 'start of month', '-1 month') "
+            f"AND {col_ref} < DATE('now', 'start of month')"
+        )
+    if "this month" in low:
+        if is_mysql:
+            return f"{col_ref} >= DATE_FORMAT(CURDATE(), '%Y-%m-01')"
+        return f"{col_ref} >= DATE('now', 'start of month')"
+    if "last year" in low or "past year" in low:
+        if is_mysql:
+            return (
+                f"{col_ref} >= DATE_FORMAT(DATE_SUB(CURDATE(), INTERVAL 1 YEAR), '%Y-01-01') "
+                f"AND {col_ref} < DATE_FORMAT(CURDATE(), '%Y-01-01')"
+            )
+        return (
+            f"{col_ref} >= DATE('now', 'start of year', '-1 year') "
+            f"AND {col_ref} < DATE('now', 'start of year')"
+        )
+    if "this year" in low:
+        if is_mysql:
+            return f"{col_ref} >= DATE_FORMAT(CURDATE(), '%Y-01-01')"
+        return f"{col_ref} >= DATE('now', 'start of year')"
+    return None
+
+
+def _where_clause(question, columns, table=None, dialect="MySQL"):
     lowered = question.lower()
     aliases = _column_aliases(columns)
     conditions = []
@@ -346,6 +393,24 @@ def _where_clause(question, columns, table=None):
             if not raw_value or raw_value.lower() in {"the", "a", "an", "employees", "customers"}:
                 continue
 
+            end_pos = value_start + (stop.start() if stop else len(value_tail))
+            if comparator in {"IN", "="}:
+                rel_date = _relative_date_condition(quote_identifier(column), raw_value, dialect=dialect)
+                if rel_date:
+                    conditions.append((match.start(), rel_date, end_pos))
+                    explicit_positions.append((match.start(), end_pos))
+                    continue
+
+            if table and comparator in {">", ">=", "<", "<=", "=", "<>"} and re.fullmatch(
+                r"(?:the\s+)?(?:average|avg|mean)(?:\s+[A-Za-z_][A-Za-z0-9_\s]*)?",
+                raw_value.strip(" .?!"),
+                re.IGNORECASE,
+            ):
+                subq = f"(SELECT AVG({quote_identifier(column)}) FROM {quote_identifier(table)})"
+                conditions.append((match.start(), f"{quote_identifier(column)} {comparator} {subq}", end_pos))
+                explicit_positions.append((match.start(), end_pos))
+                continue
+
             literal = _literal(raw_value)
             if literal == "NULL":
                 if comparator == "=":
@@ -363,7 +428,6 @@ def _where_clause(question, columns, table=None):
                     continue
                 literal = "(" + ", ".join(_literal(item) for item in choices) + ")"
 
-            end_pos = value_start + (stop.start() if stop else len(value_tail))
             conditions.append((
                 match.start(),
                 f"{quote_identifier(column)} {comparator} {literal}",
@@ -631,6 +695,59 @@ def _parse_assignments(text, table, columns):
     return assignments
 
 
+def _old_to_new_update_sql(question, schema):
+    request = re.split(
+        r"\s+\(continuing previous query on\b",
+        question,
+        maxsplit=1,
+        flags=re.IGNORECASE,
+    )[0].strip()
+    if not re.match(r"\s*(?:change|modify|edit)\b", request, re.IGNORECASE):
+        return None
+
+    table = _table_matches(request, schema)
+    if table is None:
+        table = _table_matches(question, schema)
+    if table is None and len(schema) == 1:
+        table = next(iter(schema))
+    if table is None:
+        return None
+
+    table_alias = table.lower().replace("_", " ")
+    table_aliases = {table_alias}
+    if table_alias.endswith("ies"):
+        table_aliases.add(table_alias[:-3] + "y")
+    elif table_alias.endswith("s"):
+        table_aliases.add(table_alias[:-1])
+    table_pattern = "|".join(
+        re.escape(alias).replace(r"\ ", r"[\s_-]+")
+        for alias in sorted(table_aliases, key=len, reverse=True)
+    )
+    match = re.fullmatch(
+        rf"\s*(?:change|modify|edit)\s+(?:the\s+)?"
+        rf"(?:(?:{table_pattern})\s+)?(.+?)\s+(?:of|from)\s+"
+        r"(.+?)\s+(?:into|to)\s+(.+?)\s*",
+        request,
+        re.IGNORECASE,
+    )
+    if not match:
+        return None
+
+    column, old_value, new_value = match.groups()
+    columns = schema[table]
+    assignments = _parse_assignments(f"{column} = {new_value}", table, columns)
+    conditions = _parse_assignments(f"{column} = {old_value}", table, columns)
+    set_sql = ", ".join(
+        f"{quote_identifier(name)} = {value}"
+        for name, value in assignments.items()
+    )
+    where_sql = " AND ".join(
+        f"{quote_identifier(name)} = {value}"
+        for name, value in conditions.items()
+    )
+    return f"UPDATE {quote_identifier(table)} SET {set_sql} WHERE {where_sql}"
+
+
 def _update_sql(question, schema):
     lowered = question.lower()
     if not re.search(r"\b(?:update|change|modify|edit|set)\b", lowered):
@@ -639,6 +756,10 @@ def _update_sql(question, schema):
         # Avoid intercepting SELECT/DDL/INSERT/DELETE requests that happen to contain 'set'
         if not re.search(r"\b(?:update|change|modify|edit)\b", lowered):
             return None
+
+    old_to_new_sql = _old_to_new_update_sql(question, schema)
+    if old_to_new_sql is not None:
+        return old_to_new_sql
 
     table = _table_matches(question, schema)
     if table is None:
@@ -850,7 +971,8 @@ def _join_select_sql(question, schema):
     if aggregate and (t1_cols or t2_cols):
         group_col = None
         group_match = re.search(
-            r"(?:\bgroup(?:ed)?\s+by\b|\b(?:in\s+each|per|for\s+each)\b)\s+(.+)$",
+            r"(?:\bgroup(?:ed)?\s+by\b|\b(?:in\s+each|per|for\s+each)\b)\s+(.+?)"
+            r"(?:\s+(?:having|order(?:ed)?\s+by|sort(?:ed)?\s+by|limit|top\s+\d+)\b|$)",
             question,
             re.IGNORECASE,
         )
@@ -865,25 +987,47 @@ def _join_select_sql(question, schema):
         if aggregate == "COUNT":
             agg_expr = "COUNT(*) AS row_count"
         else:
-            agg_col = _aggregate_column(question, schema[t1])
+            agg_scope = re.split(
+                r"\b(?:group(?:ed)?\s+by|order(?:ed)?\s+by|sort(?:ed)?\s+by|in\s+each|per|for\s+each|limit)\b",
+                question,
+                maxsplit=1,
+                flags=re.IGNORECASE,
+            )[0]
+            group_bare = group_col.split(".")[-1].strip("`") if group_col else None
+            agg_col = _aggregate_column(agg_scope, schema[t1])
             agg_table = t1
-            if not agg_col:
-                agg_col = _aggregate_column(question, schema[t2])
+            if not agg_col or agg_col == group_bare:
+                agg_col = _aggregate_column(agg_scope, schema[t2])
                 agg_table = t2
             if not agg_col:
                 return None
             alias = "average_value" if aggregate == "AVG" else "total_value"
             agg_expr = f"{aggregate}({quote_identifier(agg_table)}.{quote_identifier(agg_col)}) AS {alias}"
 
+        order_suffix = ""
+        direction = (
+            "ASC"
+            if re.search(r"\b(?:lowest|least|ascending|asc|worst)\b", lowered)
+            else "DESC"
+        )
+        if re.search(r"\b(?:order(?:ed)?|sort(?:ed)?)\s+by\b|\b(?:highest|lowest|top|most|least|best|worst)\b", lowered):
+            order_target = alias if aggregate != "COUNT" else "row_count"
+            order_suffix = f" ORDER BY {order_target} {direction}"
+
+        limit_suffix = ""
+        limit_match = re.search(r"\b(?:top|limit)\s+(\d+)\b", lowered)
+        if limit_match:
+            limit_suffix = f" LIMIT {int(limit_match.group(1))}"
+
         if group_col:
-            return f"SELECT {group_col}, {agg_expr} {join_clause} GROUP BY {group_col}"
-        return f"SELECT {agg_expr} {join_clause}"
+            return f"SELECT {group_col}, {agg_expr} {join_clause} GROUP BY {group_col}{order_suffix}{limit_suffix}"
+        return f"SELECT {agg_expr} {join_clause}{order_suffix}{limit_suffix}"
 
     select_clause = ", ".join(selected) if selected else "*"
     return f"SELECT {select_clause} {join_clause}"
 
 
-def _schema_select_sql(question, schema):
+def _schema_select_sql(question, schema, dialect="MySQL"):
     lowered = question.lower()
     if not re.search(
         r"\b(?:show|list|find|get|select|display|return|sort|order|rank|arrange|count|how\s+many|"
@@ -896,10 +1040,16 @@ def _schema_select_sql(question, schema):
     table = _table_matches(question, schema)
     table_was_named = table is not None
     if table is None:
-        possible_tables = [
-            name for name, table_columns in schema.items()
+        scored_tables = [
+            (len(_mentioned_columns(question, table_columns)), name)
+            for name, table_columns in schema.items()
             if _mentioned_columns(question, table_columns)
         ]
+        if scored_tables:
+            best_score = max(score for score, _ in scored_tables)
+            possible_tables = [name for score, name in scored_tables if score == best_score]
+        else:
+            possible_tables = []
         if len(possible_tables) == 1:
             table = possible_tables[0]
         elif not possible_tables:
@@ -1018,7 +1168,7 @@ def _schema_select_sql(question, schema):
         )
 
     sql = f"SELECT {select_sql} FROM {table_sql}"
-    where_clause = _where_clause(question, columns, table)
+    where_clause = _where_clause(question, columns, table, dialect=dialect)
     if re.search(r"\b(?:where|whose|between)\b", lowered) and not where_clause:
         raise ValueError(
             "The requested filter could not be matched to a condition on a "
@@ -1032,7 +1182,7 @@ def _schema_select_sql(question, schema):
 
     order_column = None
     order_match = re.search(
-        r"\b(?:order|sort)\b.{0,40}?\bby\s+(.+?)(?:\s+limit|\s+top\s+\d+|$)",
+        r"\b(?:order(?:ed)?|sort(?:ed)?)\b.{0,40}?\bby\s+(.+?)(?:\s+limit|\s+top\s+\d+|$)",
         question,
         re.IGNORECASE,
     )
@@ -1513,26 +1663,61 @@ def _insert_sql(question, schema, table_metadata=None):
     )
 
 
-def _generate_with_local_transformer(question, schema, model, tokenizer, device, dialect="sqlite"):
-    """Run schema-grounded inference with the local PyTorch Transformer."""
+def _generate_with_local_transformer(
+    question,
+    schema,
+    model,
+    tokenizer,
+    device,
+    dialect="sqlite",
+    table_metadata=None,
+    foreign_keys=None,
+    sample_values=None,
+    structured_intent=None,
+):
+    """Run rich schema-grounded and constrained inference with the local PyTorch Transformer."""
     if model is None or tokenizer is None or device is None:
         raise ValueError("Local PyTorch Transformer is not loaded. Run `python main.py train` first.")
 
     import torch
 
     canonical_source, _, bindings = build_schema_prompt_and_bindings(
-        question, schema, dialect=dialect.lower()
+        question,
+        schema,
+        dialect=dialect.lower(),
+        table_metadata=table_metadata,
+        foreign_keys=foreign_keys,
+        sample_values=sample_values,
+        structured_intent=structured_intent,
     )
     source_ids = tokenizer.encode(canonical_source)
     source_tensor = torch.tensor([source_ids], device=device)
 
-    generated = model.generate(
-        source_tensor,
-        sos_id=tokenizer.word_to_id.get("<SOS>", 2),
-        eos_id=tokenizer.word_to_id.get("<EOS>", 3),
-        max_len=120,
-        beam_size=3,
-    )
+    # Constrained decoding: block placeholder tokens that are not bound to the current schema/question
+    valid_placeholders = bindings.placeholder_tokens()
+    blocked_ids = [
+        tid
+        for tok, tid in tokenizer.word_to_id.items()
+        if re.fullmatch(r"<(?:tbl|col|str|num)_\d+>", tok) and tok not in valid_placeholders
+    ]
+    if "<UNK>" in tokenizer.word_to_id:
+        blocked_ids.append(tokenizer.word_to_id["<UNK>"])
+
+    gen_kwargs = {
+        "sos_id": tokenizer.word_to_id.get("<SOS>", 2),
+        "eos_id": tokenizer.word_to_id.get("<EOS>", 3),
+        "max_len": min(384, getattr(model, "max_len", 384)),
+        "beam_size": 3,
+    }
+    try:
+        generated = model.generate(
+            source_tensor,
+            blocked_token_ids=blocked_ids,
+            **gen_kwargs,
+        )
+    except TypeError:
+        generated = model.generate(source_tensor, **gen_kwargs)
+
     canonical_sql = tokenizer.decode(generated.cpu().tolist())
     reconstructed = reconstruct_sql(canonical_sql, bindings, quote_identifiers=True)
 
@@ -1542,7 +1727,7 @@ def _generate_with_local_transformer(question, schema, model, tokenizer, device,
     return reconstructed
 
 
-def _generate_with_rules(question, schema):
+def _generate_with_rules(question, schema, dialect="MySQL"):
     for builder in (
         _schema_ddl_sql,
         _insert_sql,
@@ -1550,12 +1735,11 @@ def _generate_with_rules(question, schema):
         _delete_sql,
         _top_products_sql,
         _join_select_sql,
-        _schema_select_sql,
     ):
         sql = builder(question, schema)
         if sql is not None:
             return sql
-    return None
+    return _schema_select_sql(question, schema, dialect=dialect)
 
 
 def _explicit_table_from_question(question, schema):

@@ -5,6 +5,8 @@ import re
 INTENT_TEXT_TO_SQL = "text_to_sql"
 INTENT_FOLLOW_UP = "follow_up"
 INTENT_SQL_EXPLANATION = "sql_explanation"
+INTENT_FORECAST = "forecast"
+INTENT_REPORT = "report"
 INTENT_GENERAL_QUESTION = "general_question"
 INTENT_AMBIGUOUS = "ambiguous"
 INTENT_UNSUPPORTED = "unsupported"
@@ -24,8 +26,29 @@ class IntentResult:
 
 _EXPLAIN_PATTERNS = re.compile(
     r"\b(?:explain|describe|break\s+down|what\s+does|how\s+does|walk\s+through|interpret|"
-    r"summarize|meaning\s+of)\b.*\b(?:sql|query|statement|above|previous|last|result|results|output|rows?)\b|"
-    r"^(?:explain|summarize)\s+(?:this|that|it|the\s+query|the\s+sql|the\s+results?)\b",
+    r"summarize|meaning\s+of)\b.*\b(?:sql|query|statement|above|previous|last|result|results|output|rows?|forecast|prediction|uncertainty|confidence|anomal(?:y|ies)|insights?)\b|"
+    r"^(?:explain|summarize)\s+(?:this|that|it|the\s+query|the\s+sql|the\s+results?|the\s+forecast)\b",
+    re.IGNORECASE,
+)
+
+_FORECAST_FOLLOWUP_PATTERNS = re.compile(
+    r"\b(?:assumptions?|limitations?|uncertainty|confidence\s+interval|prediction\s+interval|"
+    r"how\s+(?:reliable|accurate|uncertain|confident)|"
+    r"why\s+(?:did\s+you\s+)?(?:choose|select|pick|use)\b.*\b(?:method|model|smoothing|moving\s+average|arima)|"
+    r"guaranteed|could\s+(?:actual|it|sales|revenue|demand|inventory)\s+be\s+(?:lower|higher|different))\b",
+    re.IGNORECASE,
+)
+
+_FORECAST_PATTERNS = re.compile(
+    r"\b(?:predict|forecast|project|estimate\s+future|future\s+trend|"
+    r"next\s+(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|twelve)\s+"
+    r"(?:days?|weeks?|months?|quarters?|years?))\b",
+    re.IGNORECASE,
+)
+
+_REPORT_PATTERNS = re.compile(
+    r"\b(?:generate|create|build|export|download|prepare|make)\s+(?:a|an|the)?\s*"
+    r"(?:[a-z0-9_-]+\s+){0,4}?(?:report|pdf\s+report|excel\s+report|xlsx\s+report)\b",
     re.IGNORECASE,
 )
 
@@ -36,11 +59,33 @@ _UNSUPPORTED_DB_PATTERNS = re.compile(
     re.IGNORECASE,
 )
 
-_FOLLOW_UP_CUES = re.compile(
+_ANAPHORIC_CUES = re.compile(
+    r"\b(?:those|them|these|their|they|its|that\s+query|that\s+table|previous\s+(?:query|result|table|step|stage)|"
+    r"the\s+same|same\s+for|same\s+in|same\s+with|instead|also|"
+    r"go\s+back|return\s+to\s+(?:the\s+)?previous|undo\s+(?:last\s+)?(?:step|filter|drill))\b|"
+    r"^(?:what\s+about|how\s+about|and\s+what\s+about|and\s+for|now\b|then\b)\b",
+    re.IGNORECASE,
+)
+
+# Match pronoun "it"/"It" case-sensitively so uppercase acronyms like "IT department" are not treated as anaphora.
+_PRONOUN_IT_CUE = re.compile(
+    r"\b(?:it|It)\b(?!\s+(?:department|dept|team|staff|support|sector|systems?)\b)"
+)
+
+
+def _has_anaphora_cue(text):
+    return bool(_ANAPHORIC_CUES.search(text) or _PRONOUN_IT_CUE.search(text))
+
+_REFINEMENT_CUES = re.compile(
     r"^(?:and\b|also\b|now\b|then\b|instead\b|only\b|just\b|sort\b|order\b|filter\b|"
-    r"group\b|limit\b|top\s+\d+\b|bottom\s+\d+\b|what\s+about\b|how\s+about\b|same\s+for\b|"
-    r"from\s+those\b|among\s+them\b|for\s+those\b|narrow\b|with\s+only\b)|"
-    r"\b(?:those|them|these|that\s+query|previous\s+(?:query|result|table)|their)\b",
+    r"group\b|limit\b|exclude\b|without\b|narrow\b|make\s+it\b|change\b|switch\b|compare\b|break\b|drill\b)|"
+    r"^(?:show|list|get|give|return|display|keep)\s+(?:only|just|detailed|individual|underlying)\b|"
+    r"\b(?:only\s+(?:the\s+)?(?:top|bottom|first|last)\s+\d+|"
+    r"(?:top|bottom|first|last)\s+\d+|"
+    r"break\s+(?:it|this|that)?\s*down|drill\s+down|detailed\s+records?|individual\s+records?|"
+    r"(?:highest|lowest|top|best|worst|bottom)[- ]performing|"
+    r"(?:daily|weekly|monthly|quarterly|yearly)\s+performance|"
+    r"last\s+month|this\s+month|past\s+month|last\s+year|this\s+year|today|yesterday)\b",
     re.IGNORECASE,
 )
 
@@ -61,12 +106,38 @@ _DB_ACTION_CUES = re.compile(
     re.IGNORECASE,
 )
 
+_INDEPENDENT_WRITE_CUES = re.compile(
+    r"^(?:update|change|modify|edit|set|insert|add|delete|remove|erase)\b",
+    re.IGNORECASE,
+)
+
+_DEPENDENT_OLD_TO_NEW_WRITE = re.compile(
+    r"\bchange\s+(?:the\s+)?(?:column\s+)?[A-Za-z_][A-Za-z0-9_]*\s+"
+    r"of\s+\S+\s+into\s+\S+",
+    re.IGNORECASE,
+)
+
 _AMBIGUOUS_ONLY_WORDS = {
     "it", "this", "that", "something", "anything", "data", "details", "info",
     "information", "records", "rows", "table", "show", "get", "find", "update",
     "delete", "check", "do something", "show it", "show data", "get details",
     "update it", "delete it", "show me", "find it",
 }
+
+
+def _matched_tables(text, schema):
+    lowered = text.lower()
+    matched = []
+    for table in (schema or {}):
+        tl = table.lower()
+        aliases = {tl, tl.replace("_", " ")}
+        if tl.endswith("ies"):
+            aliases.add(tl[:-3] + "y")
+        elif tl.endswith("s"):
+            aliases.add(tl[:-1])
+        if any(re.search(rf"(?<!\w){re.escape(a)}(?!\w)", lowered) for a in aliases):
+            matched.append(table)
+    return matched
 
 
 def _schema_terms(schema):
@@ -84,6 +155,17 @@ def _schema_terms(schema):
             terms.add(cl)
             terms.add(cl.replace("_", " "))
     return terms
+
+
+def _previous_tables(history, schema):
+    if not history:
+        return set()
+    prev_sql = (history[-1].get("sql") or "").lower()
+    return {
+        table
+        for table in (schema or {})
+        if re.search(rf"(?<!\w)`?{re.escape(table.lower())}`?(?!\w)", prev_sql)
+    }
 
 
 class IntentDetectionAgent:
@@ -112,13 +194,14 @@ class IntentDetectionAgent:
             for term in terms
             if len(term) >= 2
         )
+        explicit_tables = _matched_tables(text, schema)
 
-        # 1. Explicit SQL/Result Explanation request
-        if _EXPLAIN_PATTERNS.search(text):
+        # 1. Explicit SQL/Result/Forecast Explanation request
+        if _EXPLAIN_PATTERNS.search(text) or _FORECAST_FOLLOWUP_PATTERNS.search(text):
             return IntentResult(
                 intent=INTENT_SQL_EXPLANATION,
                 confidence=0.95,
-                reason="Prompt asks to explain a SQL query or query results.",
+                reason="Prompt asks to explain a SQL query, query results, or a generated forecast.",
                 route="explanation",
             )
 
@@ -136,9 +219,20 @@ class IntentDetectionAgent:
                 route="reject",
             )
 
+        # 2.5 Automated Report Generation intent (before raw SQL keyword check so "Create a report..." is caught)
+        if _REPORT_PATTERNS.search(text):
+            return IntentResult(
+                intent=INTENT_REPORT,
+                confidence=0.94,
+                reason="Analytical report generation requested.",
+                route="report_pipeline",
+            )
+
         # 3. Direct raw SQL starts with SQL keyword -> SQL pipeline
         first_word = lowered.split(maxsplit=1)[0] if lowered.split() else ""
-        if first_word in {"select", "with", "insert", "update", "delete", "create", "alter", "drop"}:
+        if first_word in {"select", "with", "insert", "update", "delete", "alter", "drop"} or (
+            first_word == "create" and re.match(r"^create\s+(?:temporary\s+)?(?:table|view|index|database)\b", lowered)
+        ):
             return IntentResult(
                 intent=INTENT_TEXT_TO_SQL,
                 confidence=0.98,
@@ -155,11 +249,29 @@ class IntentDetectionAgent:
                 route="llm_general",
             )
 
-        # 5. Ambiguous / underspecified prompts
-        if lowered in _AMBIGUOUS_ONLY_WORDS or (len(lowered.split()) <= 2 and not mentions_schema and not history):
+        # 4.5 Predictive / Forecasting intent
+        if _FORECAST_PATTERNS.search(text):
+            return IntentResult(
+                intent=INTENT_FORECAST,
+                confidence=0.93,
+                reason="Forecasting or future trend prediction requested.",
+                route="forecast_pipeline",
+            )
+
+        # 4.6 Automated Report Generation intent
+        if _REPORT_PATTERNS.search(text):
+            return IntentResult(
+                intent=INTENT_REPORT,
+                confidence=0.94,
+                reason="Analytical report generation requested.",
+                route="report_pipeline",
+            )
+
+        # 5. Ambiguous / underspecified prompts or contextless follow-ups
+        if lowered in _AMBIGUOUS_ONLY_WORDS:
             return IntentResult(
                 intent=INTENT_AMBIGUOUS,
-                confidence=0.88,
+                confidence=0.9,
                 reason="Request is too vague to determine the target table or operation.",
                 needs_clarification=True,
                 clarification_message=(
@@ -169,16 +281,90 @@ class IntentDetectionAgent:
                 route="clarify",
             )
 
-        # 6. Conversational follow-up referencing prior query
-        if history and _FOLLOW_UP_CUES.search(text) and (
-            not mentions_schema or re.search(r"\b(?:those|them|these|previous|instead|also|now)\b", lowered)
-        ):
+        if not history and (_has_anaphora_cue(text) or _REFINEMENT_CUES.search(text)) and not explicit_tables:
             return IntentResult(
-                intent=INTENT_FOLLOW_UP,
+                intent=INTENT_AMBIGUOUS,
                 confidence=0.9,
-                reason="Conversational follow-up referencing prior database query context.",
-                route="sql_pipeline",
+                reason="Follow-up reference provided without prior conversation context.",
+                needs_clarification=True,
+                clarification_message=(
+                    "There is no previous query to refine yet. Please specify the table and "
+                    "what you want to see"
+                    + (f" (available tables: {', '.join(schema.keys())})." if schema else ".")
+                ),
+                route="clarify",
             )
+
+        if len(lowered.split()) <= 2 and not mentions_schema and not history:
+            return IntentResult(
+                intent=INTENT_AMBIGUOUS,
+                confidence=0.88,
+                reason="Request is too short and lacks schema or conversation context.",
+                needs_clarification=True,
+                clarification_message=(
+                    "Could you clarify which table, columns, or condition you want? "
+                    + (f"Available tables: {', '.join(schema.keys())}." if schema else "")
+                ).strip(),
+                route="clarify",
+            )
+
+        # 6. Conversational follow-up vs independent new query
+        if history:
+            prev_tables = _previous_tables(history, schema)
+            has_anaphora = _has_anaphora_cue(text)
+            has_refinement = bool(_REFINEMENT_CUES.search(text))
+
+            # A complete write request starts a new operation unless it explicitly
+            # references prior context through an anaphoric cue.
+            if (
+                _INDEPENDENT_WRITE_CUES.search(text)
+                and not has_anaphora
+                and not _DEPENDENT_OLD_TO_NEW_WRITE.search(text)
+            ):
+                return IntentResult(
+                    intent=INTENT_TEXT_TO_SQL,
+                    confidence=0.94,
+                    reason="Independent write request does not depend on prior SQL context.",
+                    route="sql_pipeline",
+                )
+
+            # If user names a completely different table with a full query and no anaphoric tie -> independent query
+            if explicit_tables and prev_tables and not (set(explicit_tables) & prev_tables) and not has_anaphora:
+                return IntentResult(
+                    intent=INTENT_TEXT_TO_SQL,
+                    confidence=0.92,
+                    reason="Independent query targeting a different table from the previous turn.",
+                    route="sql_pipeline",
+                )
+
+            # Explicit anaphora ("those customers", "their total orders", "what about...", "same for...")
+            if has_anaphora:
+                return IntentResult(
+                    intent=INTENT_FOLLOW_UP,
+                    confidence=0.95,
+                    reason="Anaphoric or comparative follow-up referencing prior conversation context.",
+                    route="sql_pipeline",
+                )
+
+            # Elliptical refinement without naming a full table ("Show only the top 5", "Sort by salary desc")
+            if has_refinement and not explicit_tables:
+                return IntentResult(
+                    intent=INTENT_FOLLOW_UP,
+                    confidence=0.92,
+                    reason="Incomplete refinement modifying the previous query.",
+                    route="sql_pipeline",
+                )
+
+            # Short fragment mentioning only a column/filter value without a table ("in Chennai", "salary > 50000")
+            if not explicit_tables and (mentions_schema or len(lowered.split()) <= 5) and not re.search(
+                r"\b(?:create|drop|alter|insert|delete)\b", lowered
+            ):
+                return IntentResult(
+                    intent=INTENT_FOLLOW_UP,
+                    confidence=0.85,
+                    reason="Context-dependent fragment relying on the previous query's table/entities.",
+                    route="sql_pipeline",
+                )
 
         # 7. Database-related NL-to-SQL request
         if mentions_schema or _DB_ACTION_CUES.search(text):
